@@ -1,0 +1,58 @@
+services:
+  presales-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: presales_app
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=${DATABASE_URL_HOST}
+      - DOCLING_API_URL=http://docling-service:5001
+      - LANGGRAPH_CHECKPOINT_DB=${LANGGRAPH_CHECKPOINT_DB_HOST}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./storage:/app/storage
+    depends_on:
+      docling-service:
+        condition: service_started
+    restart: unless-stopped
+
+  # 1. Dịch vụ bóc tách tài liệu HSMT (PDF/DOCX -> Markdown giữ nguyên bảng biểu)
+  docling-service:
+    image: quay.io/docling-project/docling-serve:latest
+    container_name: presales_docling
+    ports:
+      - "5001:5001"
+    environment:
+      - DOCLING_SERVE_ENABLE_UI=true
+    volumes:
+      - ./storage/uploads:/data/uploads
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:5001/health', timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  # 2. Dịch vụ giám sát & Tracing AI Agent (Langfuse)
+  langfuse-server:
+    image: langfuse/langfuse:2
+    container_name: presales_langfuse
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=${LANGFUSE_DATABASE_URL}
+      - NEXTAUTH_SECRET=${LANGFUSE_NEXTAUTH_SECRET}
+      - SALT=${LANGFUSE_SALT}
+      - NEXTAUTH_URL=http://localhost:3000
+      - TELEMETRY_ENABLED=false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

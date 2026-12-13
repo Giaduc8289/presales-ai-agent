@@ -1,0 +1,11 @@
+.venv/
+.git/
+.env
+.env.*
+storage/
+gd_data/
+ketqua/
+thuvien/
+__pycache__/
+*.py[cod]
+.pytest_cache/
