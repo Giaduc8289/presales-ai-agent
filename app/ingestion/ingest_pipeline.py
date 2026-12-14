@@ -6,6 +6,7 @@ import math
 import hashlib
 import threading
 import argparse
+from functools import lru_cache
 from pathlib import Path
 from typing import List, Dict, Optional, Any, Callable
 import psycopg
@@ -29,6 +30,79 @@ _raw_keys = os.getenv("GOOGLE_API_KEYS") or os.getenv("GOOGLE_API_KEY", "")
 API_KEYS = [k.strip() for k in _raw_keys.split(",") if k.strip()]
 _key_index = 0
 _key_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _ensure_knowledge_version_schema() -> None:
+    with psycopg.connect(CONN_STR) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS "
+                "is_active BOOLEAN NOT NULL DEFAULT TRUE;"
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS knowledge_document_versions (
+                    version_id BIGSERIAL PRIMARY KEY,
+                    module_name VARCHAR(100) NOT NULL,
+                    doc_name VARCHAR(255) NOT NULL,
+                    knowledge_tier VARCHAR(32) NOT NULL,
+                    industry VARCHAR(255) NOT NULL DEFAULT '',
+                    project_year VARCHAR(16) NOT NULL DEFAULT '',
+                    source_sha256 VARCHAR(64) NOT NULL,
+                    doc_type VARCHAR(64) NOT NULL,
+                    version_label VARCHAR(128) NOT NULL,
+                    chunk_count INTEGER NOT NULL,
+                    status VARCHAR(16) NOT NULL
+                        CHECK (status IN ('STAGING', 'ACTIVE', 'INACTIVE')),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    activated_at TIMESTAMPTZ,
+                    UNIQUE (
+                        module_name, doc_name, knowledge_tier, industry,
+                        project_year, source_sha256
+                    )
+                );
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO knowledge_document_versions (
+                    module_name, doc_name, knowledge_tier, industry, project_year,
+                    source_sha256, doc_type, version_label, chunk_count, status,
+                    activated_at
+                )
+                SELECT module_name, doc_name,
+                       COALESCE(metadata->>'knowledge_tier', 'PRODUCT'),
+                       COALESCE(metadata->>'industry', ''),
+                       COALESCE(metadata->>'project_year', ''),
+                       source_sha256,
+                       COALESCE(MAX(metadata->>'doc_type'), 'SRS'),
+                       COALESCE(MAX(metadata->>'version'), '1.0'),
+                       COUNT(*)::INTEGER,
+                       CASE WHEN BOOL_OR(is_active) THEN 'ACTIVE' ELSE 'INACTIVE' END,
+                       CASE WHEN BOOL_OR(is_active) THEN CURRENT_TIMESTAMP ELSE NULL END
+                FROM knowledge_chunks
+                WHERE source_sha256 IS NOT NULL AND module_name IS NOT NULL
+                GROUP BY module_name, doc_name,
+                         COALESCE(metadata->>'knowledge_tier', 'PRODUCT'),
+                         COALESCE(metadata->>'industry', ''),
+                         COALESCE(metadata->>'project_year', ''),
+                         source_sha256
+                ON CONFLICT (
+                    module_name, doc_name, knowledge_tier, industry,
+                    project_year, source_sha256
+                ) DO NOTHING;
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_knowledge_version_scope
+                ON knowledge_document_versions (
+                    module_name, doc_name, knowledge_tier, industry,
+                    project_year, created_at DESC
+                );
+                """
+            )
 
 
 def _get_next_api_key() -> str:
@@ -163,7 +237,9 @@ def ingest_document(
     print(f"   -> Đã phân rã thành {total_chunks} chunks tri thức.")
 
     if not chunks:
-        return 0
+        raise ValueError(
+            f"Tài liệu '{doc_name}' không tạo được đoạn tri thức; phiên bản hiện tại được giữ nguyên."
+        )
 
     base_meta = {
         "doc_type": doc_type,
@@ -173,25 +249,27 @@ def ingest_document(
     if extra_metadata:
         base_meta.update(extra_metadata)
 
+    _ensure_knowledge_version_schema()
+    scope_lock_a = f"{module_name}:{doc_name}"
+    scope_lock_b = "|".join(
+        str(base_meta.get(field, ""))
+        for field in ("knowledge_tier", "industry", "project_year")
+    )
     with psycopg.connect(CONN_STR) as conn:
         register_vector(conn)
         with conn.cursor() as cur:
-            cur.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS content_hash VARCHAR(64);")
-            cur.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS source_sha256 VARCHAR(64);")
-            cur.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS source_page INTEGER;")
-            cur.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS source_sheet VARCHAR(255);")
             cur.execute(
-                "CREATE INDEX IF NOT EXISTS idx_knowledge_source_hash "
-                "ON knowledge_chunks (module_name, doc_name, source_sha256);"
+                "SELECT pg_advisory_lock(hashtext(%s), hashtext(%s));",
+                (scope_lock_a, scope_lock_b),
             )
-            conn.commit()
-            existing_sections = set()
             cur.execute(
-                "SELECT DISTINCT source_sha256 FROM knowledge_chunks "
+                "SELECT source_sha256, COUNT(*) FROM knowledge_chunks "
                 "WHERE doc_name = %s AND module_name = %s "
                 "AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s "
                 "AND COALESCE(metadata->>'industry', '') = %s "
-                "AND COALESCE(metadata->>'project_year', '') = %s;",
+                "AND COALESCE(metadata->>'project_year', '') = %s "
+                "AND is_active = TRUE "
+                "GROUP BY source_sha256;",
                 (
                     doc_name, module_name,
                     str(base_meta.get("knowledge_tier", "PRODUCT")),
@@ -199,37 +277,167 @@ def ingest_document(
                     str(base_meta.get("project_year", "")),
                 ),
             )
-            stored_source_hashes = {r[0] for r in cur.fetchall() if r[0]}
-
-            source_changed = bool(stored_source_hashes) and source_sha256 not in stored_source_hashes
-            if resume_existing and not source_changed:
+            active_source_counts = {
+                row[0]: row[1] for row in cur.fetchall() if row[0]
+            }
+            if resume_existing and active_source_counts.get(source_sha256) == total_chunks:
                 cur.execute(
-                    "SELECT section_ref, content FROM knowledge_chunks WHERE doc_name = %s AND module_name = %s "
+                    "UPDATE knowledge_chunks SET metadata = %s::jsonb "
+                    "WHERE doc_name = %s AND module_name = %s "
                     "AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s "
                     "AND COALESCE(metadata->>'industry', '') = %s "
-                    "AND COALESCE(metadata->>'project_year', '') = %s;",
+                    "AND COALESCE(metadata->>'project_year', '') = %s "
+                    "AND source_sha256 = %s AND is_active = TRUE;",
+                    (
+                        json.dumps(base_meta, ensure_ascii=False),
+                        doc_name, module_name,
+                        str(base_meta.get("knowledge_tier", "PRODUCT")),
+                        str(base_meta.get("industry", "")),
+                        str(base_meta.get("project_year", "")),
+                        source_sha256,
+                    ),
+                )
+                cur.execute(
+                    """
+                    UPDATE knowledge_document_versions
+                    SET doc_type = %s, version_label = %s, chunk_count = %s,
+                        status = 'ACTIVE',
+                        activated_at = COALESCE(activated_at, CURRENT_TIMESTAMP)
+                    WHERE module_name = %s AND doc_name = %s
+                      AND knowledge_tier = %s AND industry = %s
+                      AND project_year = %s AND source_sha256 = %s;
+                    """,
+                    (
+                        doc_type,
+                        version,
+                        total_chunks,
+                        module_name,
+                        doc_name,
+                        str(base_meta.get("knowledge_tier", "PRODUCT")),
+                        str(base_meta.get("industry", "")),
+                        str(base_meta.get("project_year", "")),
+                        source_sha256,
+                    ),
+                )
+                return total_chunks
+
+            staging_hashes_query = """
+                SELECT source_sha256 FROM knowledge_document_versions
+                WHERE module_name = %s AND doc_name = %s
+                  AND knowledge_tier = %s AND industry = %s AND project_year = %s
+                  AND status = 'STAGING'
+            """
+            scope_values = (
+                module_name,
+                doc_name,
+                str(base_meta.get("knowledge_tier", "PRODUCT")),
+                str(base_meta.get("industry", "")),
+                str(base_meta.get("project_year", "")),
+            )
+            if not resume_existing:
+                cur.execute(
+                    "DELETE FROM knowledge_chunks WHERE doc_name = %s AND module_name = %s "
+                    "AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s "
+                    "AND COALESCE(metadata->>'industry', '') = %s "
+                    "AND COALESCE(metadata->>'project_year', '') = %s "
+                    "AND is_active = FALSE AND source_sha256 IN (" + staging_hashes_query + ");",
                     (
                         doc_name, module_name,
                         str(base_meta.get("knowledge_tier", "PRODUCT")),
                         str(base_meta.get("industry", "")),
                         str(base_meta.get("project_year", "")),
+                        *scope_values,
                     ),
                 )
-                existing_sections = {(r[0], r[1]) for r in cur.fetchall()}
+                cur.execute(
+                    """
+                    DELETE FROM knowledge_document_versions
+                    WHERE module_name = %s AND doc_name = %s
+                      AND knowledge_tier = %s AND industry = %s AND project_year = %s
+                      AND status = 'STAGING';
+                    """,
+                    scope_values,
+                )
             else:
                 cur.execute(
                     "DELETE FROM knowledge_chunks WHERE doc_name = %s AND module_name = %s "
                     "AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s "
                     "AND COALESCE(metadata->>'industry', '') = %s "
-                    "AND COALESCE(metadata->>'project_year', '') = %s;",
+                    "AND COALESCE(metadata->>'project_year', '') = %s "
+                    "AND is_active = FALSE AND source_sha256 IS DISTINCT FROM %s "
+                    "AND source_sha256 IN (" + staging_hashes_query + ");",
                     (
                         doc_name, module_name,
                         str(base_meta.get("knowledge_tier", "PRODUCT")),
                         str(base_meta.get("industry", "")),
                         str(base_meta.get("project_year", "")),
+                        source_sha256,
+                        *scope_values,
                     ),
                 )
-                conn.commit()
+                cur.execute(
+                    """
+                    DELETE FROM knowledge_document_versions
+                    WHERE module_name = %s AND doc_name = %s
+                      AND knowledge_tier = %s AND industry = %s AND project_year = %s
+                      AND status = 'STAGING' AND source_sha256 <> %s;
+                    """,
+                    (*scope_values, source_sha256),
+                )
+
+            cur.execute(
+                """
+                INSERT INTO knowledge_document_versions (
+                    module_name, doc_name, knowledge_tier, industry, project_year,
+                    source_sha256, doc_type, version_label, chunk_count, status
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'STAGING')
+                ON CONFLICT (
+                    module_name, doc_name, knowledge_tier, industry,
+                    project_year, source_sha256
+                ) DO UPDATE SET
+                    doc_type = EXCLUDED.doc_type,
+                    version_label = EXCLUDED.version_label,
+                    chunk_count = EXCLUDED.chunk_count,
+                    status = CASE
+                        WHEN EXISTS (
+                            SELECT 1 FROM knowledge_chunks
+                            WHERE module_name = EXCLUDED.module_name
+                              AND doc_name = EXCLUDED.doc_name
+                              AND source_sha256 = EXCLUDED.source_sha256
+                              AND is_active = TRUE
+                        ) THEN 'ACTIVE'
+                        ELSE 'STAGING'
+                    END;
+                """,
+                (
+                    module_name,
+                    doc_name,
+                    str(base_meta.get("knowledge_tier", "PRODUCT")),
+                    str(base_meta.get("industry", "")),
+                    str(base_meta.get("project_year", "")),
+                    source_sha256,
+                    doc_type,
+                    version,
+                    total_chunks,
+                ),
+            )
+            conn.commit()
+
+            cur.execute(
+                "SELECT section_ref, content FROM knowledge_chunks WHERE doc_name = %s "
+                "AND module_name = %s AND source_sha256 = %s AND is_active = FALSE "
+                "AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s "
+                "AND COALESCE(metadata->>'industry', '') = %s "
+                "AND COALESCE(metadata->>'project_year', '') = %s;",
+                (
+                    doc_name, module_name, source_sha256,
+                    str(base_meta.get("knowledge_tier", "PRODUCT")),
+                    str(base_meta.get("industry", "")),
+                    str(base_meta.get("project_year", "")),
+                ),
+            )
+            existing_sections = {(row[0], row[1]) for row in cur.fetchall()}
 
             pending_chunks = [
                 c for c in chunks if (c["section_ref"], c["content"]) not in existing_sections
@@ -249,16 +457,18 @@ def ingest_document(
                     f"Đang nạp '{doc_name}': {already_saved}/{total_chunks} chunks...",
                 )
 
-            if not pending_chunks:
-                return total_chunks
-
-            batches = _build_token_safe_batches(pending_chunks, max_chars_per_batch=16000)
+            batches = (
+                _build_token_safe_batches(pending_chunks, max_chars_per_batch=16000)
+                if pending_chunks
+                else []
+            )
             insert_sql = """
                 INSERT INTO knowledge_chunks (
                     doc_name, module_name, section_ref, content, content_hash,
-                    source_sha256, source_page, source_sheet, metadata, embedding
+                    source_sha256, source_page, source_sheet, metadata, embedding,
+                    is_active
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s);
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, FALSE);
             """
 
             saved_count = already_saved
@@ -280,6 +490,11 @@ def ingest_document(
 
                 if not vectors or (stop_event and stop_event.is_set()):
                     return saved_count
+                if len(vectors) != len(batch_chunks):
+                    raise RuntimeError(
+                        f"Embedding service returned {len(vectors)} vectors for "
+                        f"{len(batch_chunks)} chunks in '{doc_name}'."
+                    )
 
                 for chunk, vec in zip(batch_chunks, vectors):
                     cur.execute(
@@ -308,12 +523,74 @@ def ingest_document(
                         f"Đang nạp '{doc_name}': {saved_count}/{total_chunks} chunks...",
                     )
 
+            cur.execute(
+                "DELETE FROM knowledge_chunks WHERE doc_name = %s AND module_name = %s "
+                "AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s "
+                "AND COALESCE(metadata->>'industry', '') = %s "
+                "AND COALESCE(metadata->>'project_year', '') = %s "
+                "AND source_sha256 = %s AND is_active = TRUE;",
+                (
+                    doc_name, module_name,
+                    str(base_meta.get("knowledge_tier", "PRODUCT")),
+                    str(base_meta.get("industry", "")),
+                    str(base_meta.get("project_year", "")),
+                    source_sha256,
+                ),
+            )
+            cur.execute(
+                "UPDATE knowledge_chunks SET is_active = (source_sha256 = %s), "
+                "metadata = CASE WHEN source_sha256 = %s THEN %s::jsonb ELSE metadata END "
+                "WHERE doc_name = %s AND module_name = %s "
+                "AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s "
+                "AND COALESCE(metadata->>'industry', '') = %s "
+                "AND COALESCE(metadata->>'project_year', '') = %s;",
+                (
+                    source_sha256,
+                    source_sha256,
+                    json.dumps(base_meta, ensure_ascii=False),
+                    doc_name,
+                    module_name,
+                    str(base_meta.get("knowledge_tier", "PRODUCT")),
+                    str(base_meta.get("industry", "")),
+                    str(base_meta.get("project_year", "")),
+                ),
+            )
+            cur.execute(
+                """
+                UPDATE knowledge_document_versions
+                SET status = 'INACTIVE'
+                WHERE module_name = %s AND doc_name = %s
+                  AND knowledge_tier = %s AND industry = %s AND project_year = %s
+                  AND source_sha256 <> %s AND status = 'ACTIVE';
+                """,
+                (*scope_values, source_sha256),
+            )
+            cur.execute(
+                """
+                UPDATE knowledge_document_versions
+                SET status = 'ACTIVE', doc_type = %s, version_label = %s,
+                    chunk_count = %s, activated_at = CURRENT_TIMESTAMP
+                WHERE module_name = %s AND doc_name = %s
+                  AND knowledge_tier = %s AND industry = %s
+                  AND project_year = %s AND source_sha256 = %s;
+                """,
+                (
+                    doc_type,
+                    version,
+                    total_chunks,
+                    *scope_values,
+                    source_sha256,
+                ),
+            )
+            conn.commit()
+
     print(f"✅ Hoàn tất nạp {saved_count} chunks của '{doc_name}' vào PostgreSQL!\n")
     return saved_count
 
 
 def list_kb_documents() -> List[Dict[str, Any]]:
     """Thống kê toàn bộ tài liệu đã nạp trong bảng knowledge_chunks để hiển thị lên UI."""
+    _ensure_knowledge_version_schema()
     with psycopg.connect(CONN_STR) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -332,6 +609,7 @@ def list_kb_documents() -> List[Dict[str, Any]]:
                         ''
                     ) AS source_fingerprint
                 FROM knowledge_chunks
+                WHERE is_active = TRUE
                 GROUP BY module_name, doc_name, COALESCE(metadata->>'knowledge_tier', 'PRODUCT'),
                          COALESCE(metadata->>'industry', ''), COALESCE(metadata->>'project_year', '')
                 ORDER BY module_name, doc_name;
@@ -363,13 +641,14 @@ def get_kb_document_chunks(
     project_year: str,
 ) -> List[Dict[str, Any]]:
     """Lấy nội dung các đoạn tri thức thuộc đúng một tài liệu trong kho."""
+    _ensure_knowledge_version_schema()
     with psycopg.connect(CONN_STR) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT section_ref, content, source_page, source_sheet, source_sha256
                 FROM knowledge_chunks
-                WHERE module_name = %s AND doc_name = %s
+                WHERE is_active = TRUE AND module_name = %s AND doc_name = %s
                   AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s
                   AND COALESCE(metadata->>'industry', '') = %s
                   AND COALESCE(metadata->>'project_year', '') = %s
@@ -391,6 +670,122 @@ def get_kb_document_chunks(
     ]
 
 
+def list_kb_document_versions(
+    module_name: str,
+    doc_name: str,
+    knowledge_tier: str,
+    industry: str,
+    project_year: str,
+) -> List[Dict[str, Any]]:
+    _ensure_knowledge_version_schema()
+    with psycopg.connect(CONN_STR) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT source_sha256, doc_type, version_label, chunk_count,
+                       status, created_at, activated_at
+                FROM knowledge_document_versions
+                WHERE module_name = %s AND doc_name = %s
+                  AND knowledge_tier = %s AND industry = %s
+                  AND project_year = %s
+                ORDER BY created_at DESC, version_id DESC;
+                """,
+                (module_name, doc_name, knowledge_tier, industry, project_year),
+            )
+            rows = cur.fetchall()
+    return [
+        {
+            "SHA-256": row[0],
+            "Loại tài liệu": row[1],
+            "Phiên bản": row[2],
+            "Số đoạn": row[3],
+            "Trạng thái": row[4],
+            "Ngày nạp": row[5],
+            "Ngày kích hoạt": row[6],
+        }
+        for row in rows
+    ]
+
+
+def activate_kb_document_version(
+    module_name: str,
+    doc_name: str,
+    knowledge_tier: str,
+    industry: str,
+    project_year: str,
+    source_sha256: str,
+) -> None:
+    _ensure_knowledge_version_schema()
+    scope_values = (module_name, doc_name, knowledge_tier, industry, project_year)
+    with psycopg.connect(CONN_STR) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_advisory_lock(hashtext(%s), hashtext(%s));",
+                (f"{module_name}:{doc_name}", "|".join(scope_values[2:])),
+            )
+            cur.execute(
+                """
+                SELECT chunk_count, status
+                FROM knowledge_document_versions
+                WHERE module_name = %s AND doc_name = %s
+                  AND knowledge_tier = %s AND industry = %s
+                  AND project_year = %s AND source_sha256 = %s
+                FOR UPDATE;
+                """,
+                (*scope_values, source_sha256),
+            )
+            version_row = cur.fetchone()
+            if not version_row:
+                raise ValueError("Không tìm thấy phiên bản tri thức đã chọn.")
+            if version_row[1] == "STAGING":
+                raise ValueError("Phiên bản này chưa nạp hoàn tất nên không thể kích hoạt.")
+
+            cur.execute(
+                """
+                SELECT COUNT(*) FROM knowledge_chunks
+                WHERE module_name = %s AND doc_name = %s
+                  AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s
+                  AND COALESCE(metadata->>'industry', '') = %s
+                  AND COALESCE(metadata->>'project_year', '') = %s
+                  AND source_sha256 = %s;
+                """,
+                (*scope_values, source_sha256),
+            )
+            if cur.fetchone()[0] != version_row[0]:
+                raise ValueError("Phiên bản tri thức không đầy đủ; không thể kích hoạt.")
+
+            cur.execute(
+                """
+                UPDATE knowledge_chunks SET is_active = (source_sha256 = %s)
+                WHERE module_name = %s AND doc_name = %s
+                  AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s
+                  AND COALESCE(metadata->>'industry', '') = %s
+                  AND COALESCE(metadata->>'project_year', '') = %s;
+                """,
+                (source_sha256, *scope_values),
+            )
+            cur.execute(
+                """
+                UPDATE knowledge_document_versions
+                SET status = 'INACTIVE'
+                WHERE module_name = %s AND doc_name = %s
+                  AND knowledge_tier = %s AND industry = %s
+                  AND project_year = %s AND status = 'ACTIVE';
+                """,
+                scope_values,
+            )
+            cur.execute(
+                """
+                UPDATE knowledge_document_versions
+                SET status = 'ACTIVE', activated_at = CURRENT_TIMESTAMP
+                WHERE module_name = %s AND doc_name = %s
+                  AND knowledge_tier = %s AND industry = %s
+                  AND project_year = %s AND source_sha256 = %s;
+                """,
+                (*scope_values, source_sha256),
+            )
+
+
 def delete_kb_document(
     module_name: str,
     doc_name: str,
@@ -399,6 +794,7 @@ def delete_kb_document(
     project_year: Optional[str] = None,
 ) -> None:
     """Xóa toàn bộ chunks của một tài liệu thuộc phân hệ chỉ định khỏi knowledge_chunks."""
+    _ensure_knowledge_version_schema()
     with psycopg.connect(CONN_STR) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -411,6 +807,25 @@ def delete_kb_document(
                     knowledge_tier, knowledge_tier,
                     industry, industry,
                     project_year, project_year,
+                ),
+            )
+            cur.execute(
+                """
+                DELETE FROM knowledge_document_versions
+                WHERE module_name = %s AND doc_name = %s
+                  AND (%s::text IS NULL OR knowledge_tier = %s::text)
+                  AND (%s::text IS NULL OR industry = %s::text)
+                  AND (%s::text IS NULL OR project_year = %s::text);
+                """,
+                (
+                    module_name,
+                    doc_name,
+                    knowledge_tier,
+                    knowledge_tier,
+                    industry,
+                    industry,
+                    project_year,
+                    project_year,
                 ),
             )
         conn.commit()

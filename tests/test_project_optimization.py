@@ -135,7 +135,8 @@ def test_excel_report_is_created_and_has_expected_sheets():
         assert workbook["Ma Trận Tuân Thủ"]["M5"].value == "Trang 9"
         price_sheet = workbook["Dự Toán Chi Phí"]
         assert any(
-            cell.value == "DỰ TOÁN SƠ BỘ — cần phê duyệt định mức trước khi phát hành"
+            cell.value
+            == "DỰ TOÁN SƠ BỘ — cần xác nhận quy mô và phê duyệt định mức trước khi phát hành"
             for row in price_sheet.iter_rows()
             for cell in row
         )

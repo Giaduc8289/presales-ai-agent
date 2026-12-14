@@ -22,6 +22,8 @@ class SizingInput(BaseModel):
     ai_concurrent_requests: Optional[int] = Field(default=None, ge=0)
     target_response_seconds: Optional[float] = Field(default=None, gt=0)
     deployment_mode: str = "UNSPECIFIED"
+    sizing_confirmed: bool = False
+    assumptions: List[str] = Field(default_factory=list)
 
 
 def calculate_project_sizing_and_pricing(params: SizingInput) -> Dict:
@@ -42,7 +44,12 @@ def calculate_project_sizing_and_pricing(params: SizingInput) -> Dict:
         raise ValueError("Bảng pricing_norms đang trống. Hãy chạy seed_pricing_norms.py trước.")
 
     line_items: List[Dict] = []
-    assumptions: List[str] = []
+    assumptions: List[str] = list(params.assumptions)
+    if not params.sizing_confirmed:
+        assumptions.append(
+            "Thông số quy mô chưa được người phụ trách xác nhận; "
+            "dự toán chỉ mang tính tham khảo, chưa thể phát hành chính thức."
+        )
     unapproved_norms = sorted(
         code for code, norm in norms.items()
         if not bool(norm.get("is_approved", False))

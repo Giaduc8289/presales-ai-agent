@@ -6,6 +6,14 @@ from typing import Optional, Dict, Any, List, Tuple
 from app.graph.workflow import get_compiled_graph, get_langfuse_handler
 from app.ingestion.ingest_pipeline import ingest_document
 from app.core.analysis_cases import update_analysis_case_status
+from app.core.background_jobs import (
+    create_background_job,
+    get_background_job,
+    heartbeat_background_job,
+    job_start_timestamp,
+    request_background_job_stop,
+    update_background_job,
+)
 
 
 @dataclass
@@ -22,6 +30,7 @@ class AnalysisJob:
     stop_event: threading.Event = field(default_factory=threading.Event)
 
     def request_stop(self):
+        request_background_job_stop(self.thread_id)
         self.stop_requested = True
         self.stop_event.set()
         self.status_text = "🛑 Đang dừng tiến trình theo yêu cầu của bạn..."
@@ -33,7 +42,65 @@ _JOBS_LOCK = threading.Lock()
 
 def get_job(thread_id: str) -> Optional[AnalysisJob]:
     with _JOBS_LOCK:
-        return _ACTIVE_JOBS.get(thread_id)
+        active = _ACTIVE_JOBS.get(thread_id)
+    if active:
+        return active
+
+    record = get_background_job(thread_id)
+    if not record or record["job_type"] != "ANALYSIS":
+        return None
+    job = AnalysisJob(
+        thread_id=thread_id,
+        bid_name=str(record["payload"].get("bid_name", "")),
+        is_running=record["status"] == "RUNNING",
+        stop_requested=bool(record["cancel_requested"]),
+        start_time=job_start_timestamp(record),
+        status_text=record["status_text"],
+        completed_batches=record["progress_current"],
+        total_batches=record["progress_total"],
+        error_message=record["error_message"],
+    )
+    return job
+
+
+def _start_heartbeat(job_id: str, job) -> tuple:
+    stop_heartbeat = threading.Event()
+
+    def _heartbeat():
+        while not stop_heartbeat.wait(10):
+            try:
+                cancellation_requested = heartbeat_background_job(job_id)
+            except Exception as exc:
+                job.error_message = f"Không thể cập nhật trạng thái job: {exc}"
+                job.status_text = job.error_message
+                job.stop_event.set()
+                return
+            if cancellation_requested:
+                job.stop_requested = True
+                job.status_text = "🛑 Đang dừng tiến trình theo yêu cầu..."
+                job.stop_event.set()
+                return
+
+    thread = threading.Thread(target=_heartbeat, daemon=True)
+    thread.start()
+    return stop_heartbeat, thread
+
+
+def _persist_job_progress(job_id: str, job) -> None:
+    update_background_job(
+        job_id,
+        status="RUNNING",
+        status_text=job.status_text,
+        progress_current=job.completed_batches
+        if hasattr(job, "completed_batches")
+        else job.current_chunks,
+        progress_total=job.total_batches
+        if hasattr(job, "total_batches")
+        else job.total_chunks,
+        completed_files=job.completed_files
+        if hasattr(job, "completed_files")
+        else None,
+    )
 
 
 def start_background_analysis(
@@ -45,10 +112,23 @@ def start_background_analysis(
     industry: str = "",
 ) -> AnalysisJob:
     job = AnalysisJob(thread_id=thread_id, bid_name=bid_name)
+    create_background_job(
+        job_id=thread_id,
+        job_type="ANALYSIS",
+        payload={
+            "bid_name": bid_name,
+            "rfp_file_path": rfp_file_path,
+            "target_module": target_module,
+            "max_concurrency": max_concurrency,
+            "industry": industry,
+        },
+        status_text=job.status_text,
+    )
     with _JOBS_LOCK:
         _ACTIVE_JOBS[thread_id] = job
 
     def _worker():
+        heartbeat_stop, heartbeat_thread = _start_heartbeat(thread_id, job)
         config = {
             "configurable": {"thread_id": thread_id},
             "callbacks": [get_langfuse_handler(session_id=thread_id)],
@@ -62,6 +142,7 @@ def start_background_analysis(
         }
 
         try:
+            _persist_job_progress(thread_id, job)
             with get_compiled_graph() as graph:
                 for event in graph.stream(initial_input, config=config, stream_mode="updates"):
                     if job.stop_event.is_set():
@@ -84,18 +165,53 @@ def start_background_analysis(
                         elif node_name == "quality_gate":
                             job.status_text = "✅ Hoàn tất phân tích! Đang mở bảng kiểm duyệt human-in-the-loop..."
                             update_analysis_case_status(thread_id, "pending_review")
+                    _persist_job_progress(thread_id, job)
 
         except Exception as exc:
             if not job.stop_event.is_set():
                 job.error_message = str(exc)
                 job.status_text = f"❌ Lỗi trong quá trình chạy: {exc}"
-                update_analysis_case_status(thread_id, "failed", str(exc))
         finally:
+            heartbeat_stop.set()
+            heartbeat_thread.join(timeout=1)
+            final_status = (
+                "FAILED"
+                if job.error_message
+                else "STOPPED"
+                if job.stop_event.is_set()
+                else "COMPLETED"
+            )
             try:
-                if job.stop_event.is_set():
+                if final_status == "STOPPED":
                     update_analysis_case_status(thread_id, "stopped")
+                elif final_status == "FAILED":
+                    update_analysis_case_status(
+                        thread_id,
+                        "failed",
+                        job.error_message,
+                    )
             finally:
                 job.is_running = False
+                if final_status == "STOPPED":
+                    job.status_text = "⏹️ Đã dừng phân tích theo yêu cầu."
+                elif final_status == "COMPLETED":
+                    job.status_text = (
+                        "✅ Hoàn tất phân tích! Đang mở bảng kiểm duyệt human-in-the-loop."
+                    )
+                try:
+                    update_background_job(
+                        thread_id,
+                        status=final_status,
+                        status_text=job.status_text,
+                        progress_current=job.completed_batches,
+                        progress_total=job.total_batches,
+                        error_message=job.error_message,
+                    )
+                except Exception as persist_error:
+                    job.error_message = (
+                        f"Không thể lưu trạng thái hoàn tất của job: {persist_error}"
+                    )
+                    job.status_text = job.error_message
 
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
@@ -116,6 +232,7 @@ class IngestJob:
     stop_event: threading.Event = field(default_factory=threading.Event)
 
     def request_stop(self):
+        request_background_job_stop(self.job_id)
         self.stop_requested = True
         self.stop_event.set()
         self.status_text = "🛑 Đang dừng nạp dữ liệu theo yêu cầu..."
@@ -127,7 +244,24 @@ _INGEST_LOCK = threading.Lock()
 
 def get_ingest_job(job_id: str) -> Optional[IngestJob]:
     with _INGEST_LOCK:
-        return _ACTIVE_INGEST_JOBS.get(job_id)
+        active = _ACTIVE_INGEST_JOBS.get(job_id)
+    if active:
+        return active
+
+    record = get_background_job(job_id)
+    if not record or record["job_type"] != "KNOWLEDGE_INGEST":
+        return None
+    return IngestJob(
+        job_id=job_id,
+        is_running=record["status"] == "RUNNING",
+        stop_requested=bool(record["cancel_requested"]),
+        start_time=job_start_timestamp(record),
+        status_text=record["status_text"],
+        current_chunks=record["progress_current"],
+        total_chunks=record["progress_total"],
+        completed_files=record["completed_files"],
+        error_message=record["error_message"],
+    )
 
 
 def start_background_ingest(
@@ -140,21 +274,38 @@ def start_background_ingest(
     extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> IngestJob:
     job = IngestJob(job_id=job_id)
+    create_background_job(
+        job_id=job_id,
+        job_type="KNOWLEDGE_INGEST",
+        payload={
+            "file_items": file_items,
+            "module_name": module_name,
+            "doc_type": doc_type,
+            "version": version,
+            "resume_existing": resume_existing,
+            "extra_metadata": extra_metadata or {},
+        },
+        status_text=job.status_text,
+    )
     with _INGEST_LOCK:
         _ACTIVE_INGEST_JOBS[job_id] = job
 
     def _worker():
+        heartbeat_stop, heartbeat_thread = _start_heartbeat(job_id, job)
         try:
+            _persist_job_progress(job_id, job)
             for idx, (f_path, orig_name) in enumerate(file_items, start=1):
                 if job.stop_event.is_set():
                     break
 
                 job.status_text = f"[{idx}/{len(file_items)}] Đang phân tích cấu trúc '{orig_name}'..."
+                _persist_job_progress(job_id, job)
 
                 def _on_progress(done: int, total: int, msg: str):
                     job.current_chunks = done
                     job.total_chunks = total
                     job.status_text = f"[{idx}/{len(file_items)}] {msg}"
+                    _persist_job_progress(job_id, job)
 
                 cnt = ingest_document(
                     file_path=f_path,
@@ -168,6 +319,7 @@ def start_background_ingest(
                 )
                 if not job.stop_event.is_set():
                     job.completed_files.append(f"{orig_name} ({cnt} chunks)")
+                    _persist_job_progress(job_id, job)
 
             if job.stop_event.is_set():
                 job.status_text = "⏹️ Đã dừng nạp dữ liệu. Các chunks đã xử lý xong trước đó đã được lưu trong DB."
@@ -178,7 +330,31 @@ def start_background_ingest(
                 job.error_message = str(exc)
                 job.status_text = f"❌ Lỗi khi nạp tri thức: {exc}"
         finally:
+            heartbeat_stop.set()
+            heartbeat_thread.join(timeout=1)
             job.is_running = False
+            final_status = (
+                "FAILED"
+                if job.error_message
+                else "STOPPED"
+                if job.stop_event.is_set()
+                else "COMPLETED"
+            )
+            try:
+                update_background_job(
+                    job_id,
+                    status=final_status,
+                    status_text=job.status_text,
+                    progress_current=job.current_chunks,
+                    progress_total=job.total_chunks,
+                    completed_files=job.completed_files,
+                    error_message=job.error_message,
+                )
+            except Exception as persist_error:
+                job.error_message = (
+                    f"Không thể lưu trạng thái hoàn tất của job: {persist_error}"
+                )
+                job.status_text = job.error_message
 
     t = threading.Thread(target=_worker, daemon=True)
     t.start()

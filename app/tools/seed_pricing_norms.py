@@ -81,12 +81,7 @@ def seed_norms():
     sql = """
     INSERT INTO pricing_norms (item_code, category, item_name, unit, unit_price, sizing_rule)
     VALUES (%s, %s, %s, %s, %s, %s::jsonb)
-    ON CONFLICT (item_code) DO UPDATE SET
-        category = EXCLUDED.category,
-        item_name = EXCLUDED.item_name,
-        unit = EXCLUDED.unit,
-        unit_price = EXCLUDED.unit_price,
-        sizing_rule = EXCLUDED.sizing_rule;
+    ON CONFLICT (item_code) DO NOTHING;
     """
     with psycopg.connect(CONN_STR) as conn:
         with conn.cursor() as cur:

@@ -5,6 +5,9 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.streamlit/secrets.toml
+.streamlit/secrets.toml.*
+!.streamlit/secrets.toml.example
 storage/
 gd_data/
 ketqua/

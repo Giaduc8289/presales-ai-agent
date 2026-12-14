@@ -2,6 +2,7 @@
 .git/
 .env
 .env.*
+.streamlit/secrets.toml
 storage/
 gd_data/
 ketqua/

@@ -10,6 +10,8 @@ CONN_STR = os.getenv("LANGGRAPH_CHECKPOINT_DB")
 def init_database():
     with psycopg.connect(CONN_STR, autocommit=True) as conn:
         with conn.cursor() as cur:
+            cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+
             # 1. Bảng lưu tri thức sản phẩm & hồ sơ thầu cũ (Hybrid Search: Vector + Full-Text)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS knowledge_chunks (
@@ -22,6 +24,7 @@ def init_database():
                     source_sha256 VARCHAR(64),
                     source_page INTEGER,
                     source_sheet VARCHAR(255),
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
                     metadata JSONB DEFAULT '{}'::jsonb,
                     embedding vector(768), -- Kích thước vector của text-embedding-004
                     tsv tsvector GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED,
@@ -32,7 +35,15 @@ def init_database():
             cur.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS source_sha256 VARCHAR(64);")
             cur.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS source_page INTEGER;")
             cur.execute("ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS source_sheet VARCHAR(255);")
+            cur.execute(
+                "ALTER TABLE knowledge_chunks ADD COLUMN IF NOT EXISTS "
+                "is_active BOOLEAN NOT NULL DEFAULT TRUE;"
+            )
             cur.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_source_hash ON knowledge_chunks (module_name, doc_name, source_sha256);")
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_knowledge_active_document "
+                "ON knowledge_chunks (module_name, doc_name, is_active);"
+            )
             # Tạo index tăng tốc tìm kiếm Vector và Từ khóa
             cur.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_embedding ON knowledge_chunks USING hnsw (embedding vector_cosine_ops);")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_knowledge_tsv ON knowledge_chunks USING gin(tsv);")

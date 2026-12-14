@@ -12,7 +12,7 @@ from app.ingestion.parser_chunker import (
     convert_file_to_markdown,
     chunk_markdown_by_headers,
 )
-from app.tools.hybrid_search import hybrid_rag_search
+from app.tools.hybrid_search import hybrid_rag_search, hybrid_rag_search_batch
 from app.tools.sizing_pricing import (
     SizingInput,
     calculate_project_sizing_and_pricing,
@@ -72,6 +72,44 @@ proposal_chain = pro_llm.with_structured_output(SolutionProposal)
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=6, max=30))
 def _invoke_with_retry(chain, payload):
     return chain.invoke(payload)
+
+
+def _build_sizing_input(
+    metrics: ProjectScaleMetrics,
+    custom_dev_mandays: float = 0.0,
+) -> SizingInput:
+    assumptions = []
+    if metrics.total_users is None:
+        assumptions.append(
+            "HSMT chưa nêu tổng người dùng; tạm tính theo giả định 200 người dùng."
+        )
+    if metrics.ccu is None:
+        assumptions.append("HSMT chưa nêu CCU; tạm tính theo giả định 100 CCU.")
+    if metrics.storage_tb is None:
+        assumptions.append("HSMT chưa nêu dung lượng; tạm tính theo giả định 1 TB.")
+    if metrics.include_hardware is None:
+        assumptions.append(
+            "HSMT chưa xác định phạm vi hạ tầng; tạm tính có máy chủ/cloud."
+        )
+
+    return SizingInput(
+        total_users=max(1, metrics.total_users or 200),
+        ccu=max(1, metrics.ccu or 100),
+        storage_tb=max(0.5, metrics.storage_tb or 1.0),
+        custom_dev_mandays=max(0.0, custom_dev_mandays),
+        include_hardware=(
+            metrics.include_hardware
+            if metrics.include_hardware is not None
+            else True
+        ),
+        retention_years=metrics.retention_years,
+        annual_pages=metrics.annual_pages,
+        ai_concurrent_requests=metrics.ai_concurrent_requests,
+        target_response_seconds=metrics.target_response_seconds,
+        deployment_mode=metrics.deployment_mode.value,
+        sizing_confirmed=metrics.sizing_confirmed,
+        assumptions=assumptions,
+    )
 
 
 # =============================================================================
@@ -143,7 +181,8 @@ def extract_requirements_node(state: PresalesGraphState):
             "system",
             "Trích xuất tổng số users, CCU, storage TB, thời gian lưu trữ năm, số trang xử lý mỗi năm, "
             "AI requests đồng thời, SLA phản hồi giây, yêu cầu GPU, và mô hình triển khai "
-            "(ON_PREMISE, PRIVATE_CLOUD, PUBLIC_CLOUD, HYBRID). Không suy diễn số liệu không có trong nguồn; "
+            "(ON_PREMISE, PRIVATE_CLOUD, PUBLIC_CLOUD, HYBRID), cùng phạm vi hạ tầng do nhà thầu cung cấp. "
+            "Không suy diễn số liệu hay phạm vi hạ tầng không có trong nguồn; "
             "để trường tùy chọn null và liệt kê giả định/còn thiếu trong assumptions."
         ),
         ("human", "{infra_texts}"),
@@ -188,18 +227,7 @@ def sizing_estimation_node(state: Dict):
     metrics = state.get("scale_metrics", ProjectScaleMetrics())
     if not isinstance(metrics, ProjectScaleMetrics):
         metrics = ProjectScaleMetrics(**metrics)
-    sizing_input = SizingInput(
-        total_users=max(1, metrics.total_users),
-        ccu=max(1, metrics.ccu),
-        storage_tb=max(0.5, metrics.storage_tb),
-        custom_dev_mandays=0,
-        include_hardware=metrics.include_hardware,
-        retention_years=metrics.retention_years,
-        annual_pages=metrics.annual_pages,
-        ai_concurrent_requests=metrics.ai_concurrent_requests,
-        target_response_seconds=metrics.target_response_seconds,
-        deployment_mode=metrics.deployment_mode.value,
-    )
+    sizing_input = _build_sizing_input(metrics)
     estimate = calculate_project_sizing_and_pricing(sizing_input)
     estimate["extended_metrics"] = metrics.model_dump()
     return {
@@ -242,13 +270,13 @@ def analyze_gap_worker(state: GapWorkerState):
     # Truy xuất RAG từ PostgreSQL cục bộ cho từng yêu cầu trong batch (không tốn quota LLM)
     batch_blocks = []
     retrieved_by_req: Dict[str, List[Dict]] = {}
-    for req_obj in req_objs:
-        docs = hybrid_rag_search(
-            query=req_obj.normalized_summary,
-            module_name=state.get("target_module"),
-            top_k=5,
-            knowledge_tier="PRODUCT",
-        )
+    retrieved_batches = hybrid_rag_search_batch(
+        [req_obj.normalized_summary for req_obj in req_objs],
+        module_name=state.get("target_module"),
+        top_k=5,
+        knowledge_tier="PRODUCT",
+    )
+    for req_obj, docs in zip(req_objs, retrieved_batches):
         retrieved_by_req[req_obj.req_id] = docs
         if docs:
             context_str = "\n".join(
@@ -387,18 +415,7 @@ def calculate_pricing_node(state: PresalesGraphState):
     if not isinstance(metrics, ProjectScaleMetrics):
         metrics = ProjectScaleMetrics(**metrics)
 
-    sizing_input = SizingInput(
-        total_users=max(1, metrics.total_users),
-        ccu=max(1, metrics.ccu),
-        storage_tb=max(0.5, metrics.storage_tb),
-        custom_dev_mandays=max(0.0, total_custom_md),
-        include_hardware=metrics.include_hardware,
-        retention_years=metrics.retention_years,
-        annual_pages=metrics.annual_pages,
-        ai_concurrent_requests=metrics.ai_concurrent_requests,
-        target_response_seconds=metrics.target_response_seconds,
-        deployment_mode=metrics.deployment_mode.value,
-    )
+    sizing_input = _build_sizing_input(metrics, custom_dev_mandays=total_custom_md)
     quote = calculate_project_sizing_and_pricing(sizing_input)
     return {
         "pricing_quote": quote,

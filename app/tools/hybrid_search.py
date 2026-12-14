@@ -1,5 +1,7 @@
 import os
 import math
+import threading
+from collections import OrderedDict
 from typing import List, Dict, Optional
 import psycopg
 from psycopg.rows import dict_row
@@ -19,37 +21,82 @@ query_embeddings_model = GoogleGenerativeAIEmbeddings(
     google_api_key=GOOGLE_API_KEY,
     task_type="retrieval_query",
 )
+_QUERY_EMBEDDING_CACHE: "OrderedDict[str, tuple]" = OrderedDict()
+_QUERY_EMBEDDING_CACHE_LOCK = threading.Lock()
+_QUERY_EMBEDDING_CACHE_SIZE = 512
 
 
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
+def _embed_queries_uncached(texts: List[str]) -> List[tuple]:
+    """Embed a group of search queries using one provider request."""
+    raw_vectors = query_embeddings_model.embed_documents(texts)
+    if len(raw_vectors) != len(texts):
+        raise RuntimeError(
+            f"Embedding service returned {len(raw_vectors)} vectors for {len(texts)} queries."
+        )
+    vectors = []
+    for raw_vector in raw_vectors:
+        if len(raw_vector) < 768:
+            raise RuntimeError(
+                f"Embedding service returned a vector with only {len(raw_vector)} dimensions."
+            )
+        vector = raw_vector[:768]
+        norm = math.sqrt(sum(value * value for value in vector)) or 1.0
+        vectors.append(tuple(value / norm for value in vector))
+    return vectors
+
+
+def embed_queries_768(texts: List[str]) -> List[List[float]]:
+    """Return cached 768-dimensional vectors, embedding cache misses in one request."""
+    normalized = [" ".join(text.split()) for text in texts]
+    vectors: List[Optional[tuple]] = [None] * len(normalized)
+    missing_positions: Dict[str, List[int]] = {}
+
+    with _QUERY_EMBEDDING_CACHE_LOCK:
+        for index, text in enumerate(normalized):
+            if not text:
+                continue
+            cached = _QUERY_EMBEDDING_CACHE.get(text)
+            if cached is not None:
+                _QUERY_EMBEDDING_CACHE.move_to_end(text)
+                vectors[index] = cached
+            else:
+                missing_positions.setdefault(text, []).append(index)
+
+    if missing_positions:
+        missing_texts = list(missing_positions)
+        embedded = _embed_queries_uncached(missing_texts)
+        with _QUERY_EMBEDDING_CACHE_LOCK:
+            for text, vector in zip(missing_texts, embedded):
+                _QUERY_EMBEDDING_CACHE[text] = vector
+                _QUERY_EMBEDDING_CACHE.move_to_end(text)
+                for index in missing_positions[text]:
+                    vectors[index] = vector
+            while len(_QUERY_EMBEDDING_CACHE) > _QUERY_EMBEDDING_CACHE_SIZE:
+                _QUERY_EMBEDDING_CACHE.popitem(last=False)
+
+    return [list(vector) if vector is not None else [] for vector in vectors]
+
+
 def embed_query_768(text: str) -> List[float]:
-    """Tạo vector truy vấn và rút gọn MRL về 768 chiều kèm chuẩn hóa L2."""
-    raw_vec = query_embeddings_model.embed_query(text)
-    v768 = raw_vec[:768]
-    norm = math.sqrt(sum(x * x for x in v768)) or 1.0
-    return [x / norm for x in v768]
+    """Tạo hoặc lấy từ cache vector truy vấn 768 chiều."""
+    return embed_queries_768([text])[0]
 
 
-def hybrid_rag_search(
-    query: str,
-    module_name: Optional[str] = None,
-    top_k: int = 5,
-    rrf_k: int = 60,
-    knowledge_tier: Optional[str] = "PRODUCT",
-    industry: Optional[str] = None,
-    project_year: Optional[int] = None,
-) -> List[Dict]:
-    """
-    Truy xuất tri thức kết hợp Vector Search + Full-Text Search (RRF) trên PostgreSQL.
-    Trả về danh sách các đoạn tài liệu kèm điểm số và thông tin trích dẫn.
-    """
+def _has_matching_documents(
+    module_name: Optional[str],
+    knowledge_tier: Optional[str],
+    industry: Optional[str],
+    project_year: Optional[int],
+) -> bool:
     with psycopg.connect(CONN_STR) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT EXISTS (
                     SELECT 1 FROM knowledge_chunks
-                    WHERE (%s::text IS NULL OR module_name = %s::text)
+                    WHERE is_active = TRUE
+                      AND (%s::text IS NULL OR module_name = %s::text)
                       AND (%s::text IS NULL OR COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s::text)
                       AND (%s::text IS NULL OR metadata->>'industry' = %s::text)
                       AND (%s::text IS NULL OR metadata->>'project_year' = %s::text)
@@ -63,12 +110,19 @@ def hybrid_rag_search(
                     str(project_year) if project_year is not None else None,
                 ),
             )
-            if not cur.fetchone()[0]:
-                return []
+            return bool(cur.fetchone()[0])
 
-    query_vec = embed_query_768(query)
 
-    # Câu truy vấn SQL dùng CTE kết hợp Semantic Rank và Keyword Rank qua RRF
+def _search_with_embedding(
+    query: str,
+    query_vec: List[float],
+    module_name: Optional[str],
+    top_k: int,
+    rrf_k: int,
+    knowledge_tier: Optional[str],
+    industry: Optional[str],
+    project_year: Optional[int],
+) -> List[Dict]:
     sql = """
     WITH semantic_search AS (
         SELECT
@@ -83,7 +137,8 @@ def hybrid_rag_search(
             1 - (embedding <=> %s::vector) AS cosine_sim,
             ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector) AS rank_vec
         FROM knowledge_chunks
-        WHERE (%s::text IS NULL OR module_name = %s::text)
+        WHERE is_active = TRUE
+          AND (%s::text IS NULL OR module_name = %s::text)
           AND (%s::text IS NULL OR COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s::text)
           AND (%s::text IS NULL OR metadata->>'industry' = %s::text)
           AND (%s::text IS NULL OR metadata->>'project_year' = %s::text)
@@ -98,7 +153,8 @@ def hybrid_rag_search(
                 ORDER BY ts_rank_cd(tsv, plainto_tsquery('simple', %s)) DESC
             ) AS rank_kw
         FROM knowledge_chunks
-        WHERE (%s::text IS NULL OR module_name = %s::text)
+        WHERE is_active = TRUE
+          AND (%s::text IS NULL OR module_name = %s::text)
           AND (%s::text IS NULL OR COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = %s::text)
           AND (%s::text IS NULL OR metadata->>'industry' = %s::text)
           AND (%s::text IS NULL OR metadata->>'project_year' = %s::text)
@@ -125,7 +181,6 @@ def hybrid_rag_search(
     ORDER BY rrf_score DESC
     LIMIT %s;
     """
-
     params = (
         query_vec, query_vec, module_name, module_name,
         knowledge_tier, knowledge_tier, industry, industry,
@@ -145,8 +200,67 @@ def hybrid_rag_search(
         with conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
+    return rerank_documents(query, [dict(row) for row in rows])
 
-    return rerank_documents(query, [dict(r) for r in rows])
+
+def hybrid_rag_search(
+    query: str,
+    module_name: Optional[str] = None,
+    top_k: int = 5,
+    rrf_k: int = 60,
+    knowledge_tier: Optional[str] = "PRODUCT",
+    industry: Optional[str] = None,
+    project_year: Optional[int] = None,
+) -> List[Dict]:
+    """
+    Truy xuất tri thức kết hợp Vector Search + Full-Text Search (RRF) trên PostgreSQL.
+    Trả về danh sách các đoạn tài liệu kèm điểm số và thông tin trích dẫn.
+    """
+    return hybrid_rag_search_batch(
+        [query],
+        module_name=module_name,
+        top_k=top_k,
+        rrf_k=rrf_k,
+        knowledge_tier=knowledge_tier,
+        industry=industry,
+        project_year=project_year,
+    )[0]
+
+
+def hybrid_rag_search_batch(
+    queries: List[str],
+    module_name: Optional[str] = None,
+    top_k: int = 5,
+    rrf_k: int = 60,
+    knowledge_tier: Optional[str] = "PRODUCT",
+    industry: Optional[str] = None,
+    project_year: Optional[int] = None,
+) -> List[List[Dict]]:
+    """Batch query embeddings and reuse cached vectors before per-query RRF retrieval."""
+    if not queries:
+        return []
+    if not _has_matching_documents(module_name, knowledge_tier, industry, project_year):
+        return [[] for _ in queries]
+
+    query_vectors = embed_queries_768(queries)
+    results = []
+    for query, vector in zip(queries, query_vectors):
+        if not query.strip() or not vector:
+            results.append([])
+            continue
+        results.append(
+            _search_with_embedding(
+                query=query,
+                query_vec=vector,
+                module_name=module_name,
+                top_k=top_k,
+                rrf_k=rrf_k,
+                knowledge_tier=knowledge_tier,
+                industry=industry,
+                project_year=project_year,
+            )
+        )
+    return results
 
 
 if __name__ == "__main__":

@@ -41,16 +41,17 @@ class RFPExtractionBatch(BaseModel):
 
 
 class ProjectScaleMetrics(BaseModel):
-    total_users: int = Field(default=200, description="Tổng số người dùng được đề cập trong HSMT (mặc định 200 nếu không ghi rõ)")
-    ccu: int = Field(default=100, description="Số người dùng truy cập đồng thời cao điểm CCU (mặc định 100)")
-    storage_tb: float = Field(default=1.0, description="Dung lượng lưu trữ ước tính tính theo TB")
-    include_hardware: bool = Field(default=True, description="HSMT có yêu cầu nhà thầu cung cấp hạ tầng máy chủ/cloud không")
+    total_users: Optional[int] = Field(None, ge=1, description="Tổng số người dùng được nêu trong HSMT")
+    ccu: Optional[int] = Field(None, ge=1, description="Số người dùng truy cập đồng thời cao điểm CCU")
+    storage_tb: Optional[float] = Field(None, gt=0, description="Dung lượng lưu trữ ước tính tính theo TB")
+    include_hardware: Optional[bool] = Field(None, description="HSMT có yêu cầu nhà thầu cung cấp hạ tầng máy chủ/cloud không")
     retention_years: Optional[float] = Field(None, gt=0, description="Thời gian lưu trữ dữ liệu tính theo năm")
     annual_pages: Optional[int] = Field(None, ge=0, description="Số trang tài liệu xử lý mỗi năm")
     ai_concurrent_requests: Optional[int] = Field(None, ge=0, description="Số yêu cầu AI đồng thời")
     target_response_seconds: Optional[float] = Field(None, gt=0, description="Thời gian phản hồi mục tiêu")
     deployment_mode: DeploymentMode = DeploymentMode.UNSPECIFIED
     assumptions: List[str] = Field(default_factory=list)
+    sizing_confirmed: bool = False
 
 
 class ComplianceStatus(str, Enum):

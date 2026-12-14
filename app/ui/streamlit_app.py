@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import hashlib
+import json
 from io import BytesIO
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from dotenv import load_dotenv
 
 from app.graph.workflow import get_compiled_graph, get_langfuse_handler
 from app.graph.nodes import calculate_pricing_node
-from app.graph.schemas import ComplianceStatus, GapAnalysisItem
+from app.graph.schemas import ComplianceStatus, GapAnalysisItem, ProjectScaleMetrics
 from app.export.excel_exporter import (
     EXCEL_REPORT_SHEETS,
     generate_presales_excel_report,
@@ -34,8 +35,10 @@ from app.ui.job_runner import (
     get_ingest_job,
 )
 from app.ingestion.ingest_pipeline import (
+    activate_kb_document_version,
     list_kb_documents,
     get_kb_document_chunks,
+    list_kb_document_versions,
     delete_kb_document,
 )
 from app.core.upload_guard import validate_upload
@@ -57,6 +60,18 @@ from app.core.report_templates import (
     list_report_templates,
     set_default_report_template,
 )
+from app.core.auth import AuthenticatedUser, user_from_oidc_claims
+from app.core.audit import list_audit_events, record_audit_event
+from app.core.pricing_admin import (
+    approve_pricing_norm,
+    list_pricing_norm_history,
+    list_pricing_norms,
+    save_pricing_norm_edits,
+)
+from app.core.background_jobs import (
+    get_background_job,
+    list_recent_background_jobs,
+)
 
 load_dotenv()
 
@@ -66,20 +81,141 @@ st.set_page_config(
     layout="wide",
 )
 
+auth_mode = os.getenv("PRESALES_AUTH_MODE", "oidc").strip().casefold()
 app_password = os.getenv("STREAMLIT_APP_PASSWORD", "").strip()
-if app_password:
+if auth_mode == "oidc":
+    if not hasattr(st, "login"):
+        st.error("Đăng nhập OIDC yêu cầu Streamlit 1.42 trở lên.")
+        st.stop()
+    oidc_user = None
+    try:
+        oidc_user = getattr(st, "user", None)
+        if oidc_user is None:
+            oidc_user = getattr(st, "experimental_user", None)
+        if oidc_user is None:
+            raise AttributeError("Streamlit user API is unavailable")
+        oidc_logged_in = oidc_user.is_logged_in
+    except AttributeError:
+        st.error(
+            "Chưa cấu hình OIDC. Hãy sao chép "
+            ".streamlit/secrets.toml.example thành secrets.toml và khai báo thông tin IdP."
+        )
+        st.stop()
+    if not oidc_logged_in:
+        st.title("Đăng nhập hệ thống")
+        st.caption("Đăng nhập qua nhà cung cấp danh tính OIDC của tổ chức.")
+        st.button("Đăng nhập OIDC", on_click=st.login, type="primary")
+        st.stop()
+    try:
+        current_user = user_from_oidc_claims(dict(oidc_user))
+    except ValueError as auth_error:
+        st.error(f"Không thể xác định danh tính OIDC: {auth_error}")
+        st.stop()
+    if not current_user.roles:
+        st.error(
+            "Tài khoản đã đăng nhập nhưng chưa được cấp vai trò ứng dụng. "
+            "Liên hệ quản trị viên để cấu hình claim vai trò trong IdP."
+        )
+        st.stop()
+elif auth_mode == "password":
     if "authenticated" not in st.session_state:
         st.session_state.authenticated = False
     if not st.session_state.authenticated:
         st.title("Đăng nhập hệ thống")
-        password = st.text_input("Mật khẩu", type="password")
+        password = st.text_input("Mật khẩu dùng chung (chỉ dùng tạm thời)", type="password")
         if st.button("Đăng nhập", type="primary"):
-            if password == app_password:
+            if app_password and password == app_password:
                 st.session_state.authenticated = True
                 st.rerun()
             else:
                 st.error("Mật khẩu không đúng.")
         st.stop()
+    legacy_role = os.getenv("PRESALES_PASSWORD_ROLE", "admin").strip().casefold()
+    if legacy_role not in {"admin", "analyst", "approver", "pricing_manager", "knowledge_manager"}:
+        st.error("PRESALES_PASSWORD_ROLE không phải vai trò hợp lệ.")
+        st.stop()
+    current_user = AuthenticatedUser(
+        subject="shared-password",
+        email="",
+        name="Tài khoản dùng chung",
+        roles=frozenset({legacy_role}),
+    )
+else:
+    st.error("PRESALES_AUTH_MODE chỉ chấp nhận 'oidc' hoặc 'password'.")
+    st.stop()
+
+st.sidebar.caption(f"Người dùng: {current_user.name}")
+st.sidebar.caption(f"Vai trò: {', '.join(sorted(current_user.roles))}")
+if current_user.has_permission("audit:read"):
+    with st.sidebar.expander("Tác vụ gần đây"):
+        try:
+            recent_jobs = list_recent_background_jobs(limit=30)
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Loại": row["job_type"],
+                            "Trạng thái": row["status"],
+                            "Tiến trình": (
+                                f"{row['progress_current']}/{row['progress_total']}"
+                                if row["progress_total"]
+                                else row["status_text"]
+                            ),
+                            "Thời gian": row["created_at"],
+                            "Lỗi": row["error_message"] or "",
+                        }
+                        for row in recent_jobs
+                    ]
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+            recoverable_jobs = [
+                row
+                for row in recent_jobs
+                if row["job_type"] == "KNOWLEDGE_INGEST"
+                and row["status"] in {"INTERRUPTED", "FAILED", "STOPPED"}
+            ]
+            if recoverable_jobs:
+                selected_job_id = st.selectbox(
+                    "Nạp tri thức cần tiếp tục",
+                    options=[row["job_id"] for row in recoverable_jobs],
+                    key="recoverable_ingest_job",
+                )
+                if st.button(
+                    "Tiếp tục nạp từ phần đã lưu",
+                    use_container_width=True,
+                    disabled=not current_user.has_permission("knowledge:ingest"),
+                ):
+                    saved_job = get_background_job(selected_job_id)
+                    payload = (saved_job or {}).get("payload", {})
+                    file_items = [
+                        (str(path), str(name))
+                        for path, name in payload.get("file_items", [])
+                    ]
+                    missing_files = [path for path, _ in file_items if not Path(path).is_file()]
+                    if not file_items or missing_files:
+                        st.error(
+                            "Không thể tiếp tục vì thiếu tệp nguồn: "
+                            + ", ".join(missing_files or ["không có dữ liệu tệp"])
+                        )
+                    else:
+                        new_job_id = f"ing_{uuid.uuid4().hex[:8]}"
+                        start_background_ingest(
+                            job_id=new_job_id,
+                            file_items=file_items,
+                            module_name=payload["module_name"],
+                            doc_type=payload["doc_type"],
+                            version=payload["version"],
+                            resume_existing=True,
+                            extra_metadata=payload.get("extra_metadata") or {},
+                        )
+                        st.session_state.ingest_job_id = new_job_id
+                        st.rerun()
+        except psycopg.Error as job_error:
+            st.error(f"Không thể tải trạng thái tác vụ: {job_error}")
+if auth_mode == "oidc":
+    st.sidebar.button("Đăng xuất", on_click=st.logout, use_container_width=True)
 
 # Khởi tạo Session State
 if "thread_id" not in st.session_state:
@@ -141,12 +277,16 @@ except Exception:
     AVAILABLE_MODULES = DEFAULT_MODULES
     _knowledge_revision = None
 
-try:
-    _recent_analysis_cases = list_recent_analysis_cases()
-    _analysis_case_error = None
-except psycopg.Error:
+if current_user.has_permission("history:read"):
+    try:
+        _recent_analysis_cases = list_recent_analysis_cases()
+        _analysis_case_error = None
+    except psycopg.Error:
+        _recent_analysis_cases = []
+        _analysis_case_error = "Không thể tải lịch sử phân tích. Hãy kiểm tra kết nối PostgreSQL."
+else:
     _recent_analysis_cases = []
-    _analysis_case_error = "Không thể tải lịch sử phân tích. Hãy kiểm tra kết nối PostgreSQL."
+    _analysis_case_error = None
 
 current_analysis_case = None
 if st.session_state.thread_id:
@@ -417,8 +557,10 @@ with st.sidebar:
         "🚀 Phân tích HSMT mới" if matching_analysis_cases else "🚀 Bắt đầu phân tích HSMT",
         type="primary",
         use_container_width=True,
-        disabled=is_job_running,
+        disabled=is_job_running or not current_user.has_permission("analysis:run"),
     )
+    if not current_user.has_permission("analysis:run"):
+        st.caption("Tài khoản hiện tại không có quyền chạy phân tích HSMT.")
 
     if st.session_state.thread_id:
         st.info(f"🔑 Mã phiên làm việc (Thread ID):\n`{st.session_state.thread_id}`")
@@ -429,10 +571,11 @@ with st.sidebar:
 st.title("📊 Trợ lý Presales AI — đối chiếu tuân thủ & dự toán thầu")
 st.caption("LangGraph multi-agent • pgvector + PostgreSQL full-text hybrid retrieval • human-in-the-loop")
 
-tab_bid, tab_kb, tab_templates = st.tabs([
+tab_bid, tab_kb, tab_templates, tab_pricing = st.tabs([
     "📊 Phân tích HSMT & lập dự toán",
     "📚 Quản lý kho tri thức sản phẩm (RAG)",
     "📄 Quản lý mẫu báo cáo",
+    "💰 Quản lý định mức",
 ])
 
 if st.session_state.ingest_job_id:
@@ -504,14 +647,41 @@ with tab_bid:
                 st.session_state.excel_path = None
                 st.session_state.docx_path = None
 
-                start_background_analysis(
-                    thread_id=new_thread_id,
-                    bid_name=bid_name_input,
-                    rfp_file_path=str(saved_path),
-                    target_module=target_module_value,
-                    max_concurrency=max_concurrency,
-                    industry=industry_input.strip(),
-                )
+                try:
+                    record_audit_event(
+                        actor=current_user,
+                        action="analysis.requested",
+                        resource_type="analysis_case",
+                        resource_id=new_thread_id,
+                        details={
+                            "bid_name": bid_name_input,
+                            "source_name": clean_name,
+                            "analysis_fingerprint": analysis_fingerprint,
+                        },
+                    )
+                    start_background_analysis(
+                        thread_id=new_thread_id,
+                        bid_name=bid_name_input,
+                        rfp_file_path=str(saved_path),
+                        target_module=target_module_value,
+                        max_concurrency=max_concurrency,
+                        industry=industry_input.strip(),
+                    )
+                except (psycopg.Error, RuntimeError) as job_error:
+                    try:
+                        update_analysis_case_status(
+                            new_thread_id,
+                            "failed",
+                            str(job_error),
+                        )
+                    except psycopg.Error as status_error:
+                        st.error(
+                            f"Không thể khởi chạy tác vụ: {job_error}. "
+                            f"Không thể cập nhật trạng thái hồ sơ: {status_error}"
+                        )
+                    else:
+                        st.error(f"Không thể khởi chạy tác vụ phân tích: {job_error}")
+                    st.stop()
                 st.rerun()
 
     if st.session_state.thread_id:
@@ -533,11 +703,28 @@ with tab_bid:
             preliminary_quote = values.get("preliminary_quote")
             low_conf_ids = set(values.get("low_confidence_ids", []))
             scale_metrics = values.get("scale_metrics")
+            if not isinstance(scale_metrics, ProjectScaleMetrics):
+                scale_metrics = ProjectScaleMetrics(**(scale_metrics or {}))
             pricing_quote = (
                 current_analysis_case.get("pricing_quote")
                 if current_analysis_case and current_analysis_case["status"] == "approved"
                 else None
             ) or values.get("pricing_quote")
+            legacy_sizing_unconfirmed = bool(
+                pricing_quote
+                and pricing_quote.get("pricing_status") == "APPROVED"
+                and not scale_metrics.sizing_confirmed
+            )
+            if legacy_sizing_unconfirmed:
+                pricing_quote = {
+                    **pricing_quote,
+                    "pricing_status": "PROVISIONAL",
+                    "assumptions": [
+                        *pricing_quote.get("assumptions", []),
+                        "Thông số quy mô chưa được người phụ trách xác nhận; "
+                        "dự toán cũ được chuyển về trạng thái sơ bộ.",
+                    ],
+                }
 
             if current_analysis_case:
                 if (
@@ -620,6 +807,7 @@ with tab_bid:
                         or not os.path.exists(st.session_state.excel_path)
                         or not st.session_state.docx_path
                         or not os.path.exists(st.session_state.docx_path)
+                        or legacy_sizing_unconfirmed
                     ):
                         excel_template = report_template_for_case(
                             current_analysis_case, "EXCEL"
@@ -670,6 +858,72 @@ with tab_bid:
                 for assumption in preliminary_quote.get("assumptions", []):
                     st.warning(assumption)
 
+            case_is_approved = bool(
+                current_analysis_case
+                and current_analysis_case["status"] == "approved"
+            )
+            can_confirm_sizing = current_user.has_permission("analysis:approve")
+            if not case_is_approved:
+                with st.expander(
+                    "Xác nhận thông số quy mô cho dự toán",
+                    expanded=not scale_metrics.sizing_confirmed,
+                ):
+                    st.caption(
+                        "Các giá trị mặc định chỉ là giả định khi HSMT không nêu số liệu. "
+                        "Chỉ đánh dấu xác nhận sau khi đã rà soát với khách hàng/đội dự án."
+                    )
+                    sizing_col1, sizing_col2, sizing_col3 = st.columns(3)
+                    with sizing_col1:
+                        sizing_total_users = st.number_input(
+                            "Tổng số người dùng",
+                            min_value=1,
+                            value=int(scale_metrics.total_users or 200),
+                            step=10,
+                            key=f"sizing_users_{st.session_state.thread_id}",
+                            disabled=not can_confirm_sizing,
+                        )
+                    with sizing_col2:
+                        sizing_ccu = st.number_input(
+                            "Người dùng đồng thời (CCU)",
+                            min_value=1,
+                            value=int(scale_metrics.ccu or 100),
+                            step=10,
+                            key=f"sizing_ccu_{st.session_state.thread_id}",
+                            disabled=not can_confirm_sizing,
+                        )
+                    with sizing_col3:
+                        sizing_storage_tb = st.number_input(
+                            "Dung lượng lưu trữ (TB)",
+                            min_value=0.1,
+                            value=float(scale_metrics.storage_tb or 1.0),
+                            step=0.5,
+                            key=f"sizing_storage_{st.session_state.thread_id}",
+                            disabled=not can_confirm_sizing,
+                        )
+                    hardware_options = ["Chưa xác định", "Có", "Không"]
+                    hardware_index = (
+                        0
+                        if scale_metrics.include_hardware is None
+                        else 1
+                        if scale_metrics.include_hardware
+                        else 2
+                    )
+                    sizing_hardware = st.selectbox(
+                        "Phạm vi máy chủ / Cloud",
+                        options=hardware_options,
+                        index=hardware_index,
+                        key=f"sizing_hardware_{st.session_state.thread_id}",
+                        disabled=not can_confirm_sizing,
+                    )
+                    sizing_confirmed = st.checkbox(
+                        "Tôi đã rà soát và xác nhận các thông số sizing trên",
+                        value=scale_metrics.sizing_confirmed,
+                        key=f"sizing_confirmed_{st.session_state.thread_id}",
+                        disabled=not can_confirm_sizing,
+                    )
+                    if not can_confirm_sizing:
+                        st.info("Chỉ người có quyền phê duyệt mới có thể xác nhận thông số dự toán.")
+
             if gap_results:
                 col1, col2, col3, col4 = st.columns(4)
                 std_count = sum(1 for g in gap_results if g.compliance_status == ComplianceStatus.STANDARD)
@@ -716,10 +970,8 @@ with tab_bid:
                     })
 
                 df_editor = pd.DataFrame(table_rows)
-                case_is_approved = bool(
-                    current_analysis_case
-                    and current_analysis_case["status"] == "approved"
-                )
+                can_edit_analysis = current_user.has_permission("analysis:edit")
+                can_approve_analysis = current_user.has_permission("analysis:approve")
 
                 st.subheader("👨‍💻 Bảng kiểm duyệt ma trận tuân thủ (human-in-the-loop)")
                 st.caption(
@@ -761,7 +1013,7 @@ with tab_bid:
                     use_container_width=True,
                     height=480,
                     hide_index=True,
-                    disabled=True if case_is_approved else [
+                    disabled=True if case_is_approved or not can_edit_analysis else [
                         "Cần duyệt",
                         "Mã YC",
                         "Chỉ mục",
@@ -804,10 +1056,13 @@ with tab_bid:
                         else "✅ Phê duyệt bảng phân tích & lập dự toán",
                         type="primary",
                         use_container_width=True,
-                        disabled=case_is_approved,
+                        disabled=case_is_approved or not can_approve_analysis,
                     )
 
                 if approve_btn:
+                    if not can_approve_analysis:
+                        st.error("Tài khoản hiện tại không có quyền phê duyệt phân tích.")
+                        st.stop()
                     edited_map = {row["Mã YC"]: row for _, row in edited_df.iterrows()}
                     updated_gap_items: list[GapAnalysisItem] = []
 
@@ -837,7 +1092,24 @@ with tab_bid:
                             with get_compiled_graph() as graph:
                                 graph.update_state(
                                     config=config,
-                                    values={"gap_results": updated_gap_items},
+                                    values={
+                                        "gap_results": updated_gap_items,
+                                        "scale_metrics": scale_metrics.model_copy(
+                                            update={
+                                                "total_users": int(sizing_total_users),
+                                                "ccu": int(sizing_ccu),
+                                                "storage_tb": float(sizing_storage_tb),
+                                                "include_hardware": (
+                                                    True
+                                                    if sizing_hardware == "Có"
+                                                    else False
+                                                    if sizing_hardware == "Không"
+                                                    else None
+                                                ),
+                                                "sizing_confirmed": bool(sizing_confirmed),
+                                            }
+                                        ),
+                                    },
                                     as_node="human_review",
                                 )
                                 final_state = graph.invoke(None, config=config)
@@ -872,6 +1144,16 @@ with tab_bid:
                                 pricing_quote=final_state.get("pricing_quote", {}),
                                 excel_template_id=excel_template["template_id"],
                                 proposal_template_id=proposal_template["template_id"],
+                            )
+                            record_audit_event(
+                                actor=current_user,
+                                action="analysis.approved",
+                                resource_type="analysis_case",
+                                resource_id=st.session_state.thread_id,
+                                details={
+                                    "bid_name": st.session_state.bid_name,
+                                    "requirement_count": len(updated_gap_items),
+                                },
                             )
                             st.rerun()
 
@@ -1011,21 +1293,30 @@ with tab_kb:
         disabled=is_ingesting,
     ).strip()
 
+    can_ingest_knowledge = current_user.has_permission("knowledge:ingest")
+    can_delete_knowledge = current_user.has_permission("knowledge:delete")
+    if not can_ingest_knowledge:
+        st.info("Tài khoản hiện tại chỉ có quyền xem kho tri thức.")
+
     kb_files = st.file_uploader(
         "Chọn một hoặc nhiều tài liệu (.docx / .pdf / .xlsx)",
         type=["docx", "pdf", "xlsx"],
         accept_multiple_files=True,
         key="kb_file_uploader",
-        disabled=is_ingesting,
+        disabled=is_ingesting or not can_ingest_knowledge,
     )
 
     resume_mode = st.checkbox(
         "♻️ Tiếp tục nạp phần còn dang dở (bỏ qua các đoạn đã lưu trong DB nếu lần trước bị dừng hoặc chạm giới hạn API)",
         value=True,
-        disabled=is_ingesting,
+        disabled=is_ingesting or not can_ingest_knowledge,
     )
 
-    ingest_btn = st.button("⚡ Nạp dữ liệu vào kho tri thức", type="primary", disabled=is_ingesting)
+    ingest_btn = st.button(
+        "⚡ Nạp dữ liệu vào kho tri thức",
+        type="primary",
+        disabled=is_ingesting or not can_ingest_knowledge,
+    )
 
     if ingest_btn:
         if not kb_files:
@@ -1040,28 +1331,56 @@ with tab_kb:
                 if upload_error:
                     st.error(f"{f_obj.name}: {upload_error}")
                     continue
-                save_kb_path = str((KB_DOCS_DIR / clean_name).resolve())
+                source_bytes = f_obj.getvalue()
+                source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+                source_dir = KB_DOCS_DIR / source_sha256
+                source_dir.mkdir(parents=True, exist_ok=True)
+                save_kb_path = str((source_dir / clean_name).resolve())
                 with open(save_kb_path, "wb") as out_f:
-                    out_f.write(f_obj.getbuffer())
+                    out_f.write(source_bytes)
                 saved_items.append((save_kb_path, clean_name))
 
             if saved_items:
                 new_ingest_id = f"ing_{uuid.uuid4().hex[:8]}"
-                st.session_state.ingest_job_id = new_ingest_id
-                start_background_ingest(
-                    job_id=new_ingest_id,
-                    file_items=saved_items,
-                    module_name=kb_module,
-                    doc_type=kb_doc_type,
-                    version=kb_version,
-                    resume_existing=resume_mode,
-                    extra_metadata={
-                        "knowledge_tier": knowledge_tier,
-                        "industry": industry,
-                        "project_year": str(project_year) if knowledge_tier == "HISTORICAL" else "",
-                    },
-                )
-                st.rerun()
+                try:
+                    start_background_ingest(
+                        job_id=new_ingest_id,
+                        file_items=saved_items,
+                        module_name=kb_module,
+                        doc_type=kb_doc_type,
+                        version=kb_version,
+                        resume_existing=resume_mode,
+                        extra_metadata={
+                            "knowledge_tier": knowledge_tier,
+                            "industry": industry,
+                            "project_year": str(project_year)
+                            if knowledge_tier == "HISTORICAL"
+                            else "",
+                        },
+                    )
+                except psycopg.Error as job_error:
+                    st.error(f"Không thể khởi chạy tác vụ nạp tri thức: {job_error}")
+                else:
+                    st.session_state.ingest_job_id = new_ingest_id
+                    try:
+                        record_audit_event(
+                            actor=current_user,
+                            action="knowledge.ingest_started",
+                            resource_type="knowledge_document",
+                            details={
+                                "documents": [name for _, name in saved_items],
+                                "module": kb_module,
+                                "document_type": kb_doc_type,
+                                "version": kb_version,
+                            },
+                        )
+                    except psycopg.Error as audit_error:
+                        st.error(
+                            "Tác vụ đã chạy nhưng không ghi được nhật ký kiểm toán: "
+                            f"{audit_error}"
+                        )
+                    else:
+                        st.rerun()
 
     st.divider()
     st.subheader("🗂️ Tài liệu trong kho tri thức")
@@ -1129,14 +1448,28 @@ with tab_kb:
                     )
 
                 source_name = Path(selected_kb["Tên tài liệu"]).name
-                source_path = (KB_DOCS_DIR / source_name).resolve()
                 kb_docs_root = KB_DOCS_DIR.resolve()
                 source_hashes = {chunk["SHA-256 nguồn"] for chunk in selected_chunks if chunk["SHA-256 nguồn"]}
-                source_is_available = (
-                    source_path.parent == kb_docs_root
-                    and source_path.is_file()
-                    and len(source_hashes) == 1
+                source_sha256 = next(iter(source_hashes)) if len(source_hashes) == 1 else ""
+                valid_source_hash = (
+                    len(source_sha256) == 64
+                    and all(character in "0123456789abcdef" for character in source_sha256)
                 )
+                hashed_source_path = (KB_DOCS_DIR / source_sha256 / source_name).resolve()
+                legacy_source_path = (KB_DOCS_DIR / source_name).resolve()
+                source_path = (
+                    hashed_source_path
+                    if valid_source_hash and hashed_source_path.is_file()
+                    else legacy_source_path
+                )
+                source_is_available = (
+                    (
+                        valid_source_hash
+                        and source_path.parent.parent == kb_docs_root
+                        and source_path.parent.name == source_sha256
+                    )
+                    or source_path.parent == kb_docs_root
+                ) and source_path.is_file() and len(source_hashes) == 1
                 source_bytes = None
                 source_read_error = None
                 if source_is_available:
@@ -1166,6 +1499,85 @@ with tab_kb:
             else:
                 st.info("Tài liệu này chưa có đoạn nội dung để hiển thị.")
 
+            kb_versions = list_kb_document_versions(
+                selected_kb["Phân hệ"],
+                selected_kb["Tên tài liệu"],
+                selected_kb["Tầng tri thức"],
+                selected_kb["Lĩnh vực"],
+                selected_kb["Năm dự án"],
+            )
+            if kb_versions:
+                st.markdown("#### Lịch sử phiên bản tri thức")
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "Phiên bản": row["Phiên bản"],
+                                "Loại": row["Loại tài liệu"],
+                                "Số đoạn": row["Số đoạn"],
+                                "Trạng thái": row["Trạng thái"],
+                                "Ngày nạp": row["Ngày nạp"],
+                                "Ngày kích hoạt": row["Ngày kích hoạt"],
+                                "SHA-256": row["SHA-256"],
+                            }
+                            for row in kb_versions
+                        ]
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                previous_versions = [
+                    row for row in kb_versions if row["Trạng thái"] != "ACTIVE"
+                ]
+                if previous_versions:
+                    selected_version_sha = st.selectbox(
+                        "Chọn phiên bản cần khôi phục",
+                        options=[row["SHA-256"] for row in previous_versions],
+                        format_func=lambda source_hash: next(
+                            f"v{row['Phiên bản']} · {row['Trạng thái']} · "
+                            f"{source_hash[:12]}"
+                            for row in previous_versions
+                            if row["SHA-256"] == source_hash
+                        ),
+                        key="kb_restore_version",
+                        disabled=not can_delete_knowledge,
+                    )
+                    selected_version = next(
+                        row
+                        for row in previous_versions
+                        if row["SHA-256"] == selected_version_sha
+                    )
+                    if st.button(
+                        "Kích hoạt phiên bản đã chọn",
+                        disabled=(
+                            not can_delete_knowledge
+                            or selected_version["Trạng thái"] == "STAGING"
+                        ),
+                    ):
+                        try:
+                            activate_kb_document_version(
+                                selected_kb["Phân hệ"],
+                                selected_kb["Tên tài liệu"],
+                                selected_kb["Tầng tri thức"],
+                                selected_kb["Lĩnh vực"],
+                                selected_kb["Năm dự án"],
+                                selected_version_sha,
+                            )
+                            record_audit_event(
+                                actor=current_user,
+                                action="knowledge.version_activated",
+                                resource_type="knowledge_document",
+                                resource_id=selected_kb["Tên tài liệu"],
+                                details={"source_sha256": selected_version_sha},
+                            )
+                        except (ValueError, psycopg.Error) as version_error:
+                            st.error(f"Không thể kích hoạt phiên bản: {version_error}")
+                        else:
+                            st.success(
+                                f"Đã kích hoạt phiên bản {selected_version['Phiên bản']}."
+                            )
+                            st.rerun()
+
             with st.expander("🗑️ Xóa tài liệu khỏi kho tri thức"):
                 selected_del_index = st.selectbox(
                     "Chọn tài liệu cần xóa",
@@ -1174,7 +1586,11 @@ with tab_kb:
                     disabled=is_ingesting,
                     key="kb_delete_document",
                 )
-                if st.button("Xác nhận xóa tài liệu này", type="secondary", disabled=is_ingesting):
+                if st.button(
+                    "Xác nhận xóa tài liệu này",
+                    type="secondary",
+                    disabled=is_ingesting or not can_delete_knowledge,
+                ):
                     selected_del = kb_records[selected_del_index]
                     delete_kb_document(
                         selected_del["Phân hệ"],
@@ -1182,6 +1598,16 @@ with tab_kb:
                         knowledge_tier=selected_del["Tầng tri thức"],
                         industry=selected_del["Lĩnh vực"],
                         project_year=selected_del["Năm dự án"],
+                    )
+                    record_audit_event(
+                        actor=current_user,
+                        action="knowledge.document_deleted",
+                        resource_type="knowledge_document",
+                        resource_id=selected_del["Tên tài liệu"],
+                        details={
+                            "module": selected_del["Phân hệ"],
+                            "knowledge_tier": selected_del["Tầng tri thức"],
+                        },
                     )
                     st.success(
                         f'Đã xóa `{selected_del["Tên tài liệu"]}` khỏi phân hệ '
@@ -1231,14 +1657,27 @@ with tab_templates:
                     ),
                     key=f"default_report_template_{template_type.lower()}",
                 )
+                can_manage_templates = current_user.has_permission("templates:manage")
                 if st.button(
                     f"Đặt mẫu {type_label} này làm mặc định",
                     key=f"set_default_report_template_{template_type.lower()}",
                     use_container_width=True,
+                    disabled=not can_manage_templates,
                 ):
-                    set_default_report_template(selected_template_id)
-                    st.success(f"Đã đổi mẫu mặc định cho báo cáo {type_label}.")
-                    st.rerun()
+                    try:
+                        set_default_report_template(selected_template_id)
+                        record_audit_event(
+                            actor=current_user,
+                            action="template.default_changed",
+                            resource_type="report_template",
+                            resource_id=str(selected_template_id),
+                            details={"template_type": template_type},
+                        )
+                    except (ValueError, psycopg.Error) as template_error:
+                        st.error(f"Không thể đổi mẫu mặc định: {template_error}")
+                    else:
+                        st.success(f"Đã đổi mẫu mặc định cho báo cáo {type_label}.")
+                        st.rerun()
 
         st.markdown("#### Các phiên bản mẫu")
         template_table = pd.DataFrame([
@@ -1269,6 +1708,9 @@ with tab_templates:
             "`gap_results` và `architecture_mermaid`."
         )
 
+        if not current_user.has_permission("templates:manage"):
+            st.info("Tài khoản hiện tại chỉ có quyền xem các mẫu báo cáo.")
+
         with st.form("report_template_upload_form", clear_on_submit=True):
             upload_col1, upload_col2, upload_col3 = st.columns([1.2, 1, 2])
             with upload_col1:
@@ -1294,6 +1736,7 @@ with tab_templates:
                 "Tải lên phiên bản mẫu",
                 type="primary",
                 use_container_width=True,
+                disabled=not current_user.has_permission("templates:manage"),
             )
 
         if submit_template:
@@ -1348,7 +1791,7 @@ with tab_templates:
                             else:
                                 template_path.write_bytes(template_bytes)
                                 file_was_created = True
-                            add_report_template(
+                            template_id = add_report_template(
                                 template_type=new_template_type,
                                 template_name=new_template_name,
                                 version=new_template_version,
@@ -1362,7 +1805,224 @@ with tab_templates:
                                 template_path.unlink()
                             st.error(f"Không thể lưu phiên bản mẫu: {template_error}")
                         else:
-                            st.success("Đã thêm phiên bản mẫu.")
-                            st.rerun()
+                            try:
+                                record_audit_event(
+                                    actor=current_user,
+                                    action="template.version_added",
+                                    resource_type="report_template",
+                                    resource_id=str(template_id),
+                                    details={
+                                        "template_type": new_template_type,
+                                        "template_name": new_template_name,
+                                        "version": new_template_version,
+                                    },
+                                )
+                            except psycopg.Error as audit_error:
+                                st.error(
+                                    "Mẫu đã được lưu nhưng không thể ghi nhật ký kiểm toán: "
+                                    f"{audit_error}"
+                                )
+                            else:
+                                st.success("Đã thêm phiên bản mẫu.")
+                                st.rerun()
     except psycopg.Error as template_db_error:
         st.error(f"Không thể truy cập danh mục mẫu báo cáo trong PostgreSQL: {template_db_error}")
+
+
+with tab_pricing:
+    st.subheader("Quản lý phiên bản định mức")
+    st.caption(
+        "Mọi thay đổi tạo phiên bản nháp mới. Định mức chỉ được dùng để lập dự toán "
+        "sau khi người có quyền phê duyệt xác nhận."
+    )
+
+    if not current_user.has_permission("pricing:read"):
+        st.info("Tài khoản hiện tại không có quyền xem định mức.")
+    else:
+        try:
+            pricing_norms = list_pricing_norms()
+            if not pricing_norms:
+                st.info("Chưa có định mức nào trong hệ thống.")
+            else:
+                editable_pricing_rows = [
+                    {
+                        "item_code": row["item_code"],
+                        "category": row["category"],
+                        "item_name": row["item_name"],
+                        "unit": row["unit"],
+                        "unit_price": float(row["unit_price"]),
+                        "version": row["version"],
+                        "sizing_rule": json.dumps(
+                            row["sizing_rule"] or {},
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        ),
+                        "version": row["version"],
+                        "status": "Đã duyệt" if row["is_approved"] else "Chờ duyệt",
+                        "updated_by": row["updated_by"] or "",
+                        "approved_by": row["approved_by"] or "",
+                    }
+                    for row in pricing_norms
+                ]
+                pricing_df = pd.DataFrame(editable_pricing_rows)
+                st.dataframe(
+                    pricing_df.drop(columns=["sizing_rule"]),
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "unit_price": st.column_config.NumberColumn(
+                            "Đơn giá (VNĐ)", format="%,.2f"
+                        ),
+                    },
+                )
+
+                can_edit_pricing = current_user.has_permission("pricing:edit")
+                edited_pricing_df = st.data_editor(
+                    pricing_df[
+                        [
+                            "item_code",
+                            "category",
+                            "item_name",
+                            "unit",
+                            "unit_price",
+                            "version",
+                            "sizing_rule",
+                        ]
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
+                    num_rows="fixed",
+                    disabled=["item_code", "version"] if can_edit_pricing else True,
+                    column_config={
+                        "item_code": st.column_config.TextColumn("Mã định mức"),
+                        "category": st.column_config.TextColumn("Nhóm"),
+                        "item_name": st.column_config.TextColumn("Tên định mức"),
+                        "unit": st.column_config.TextColumn("Đơn vị"),
+                        "unit_price": st.column_config.NumberColumn(
+                            "Đơn giá (VNĐ)", min_value=0, format="%,.2f"
+                        ),
+                        "version": st.column_config.NumberColumn("Phiên bản"),
+                        "sizing_rule": st.column_config.TextColumn(
+                            "Quy tắc sizing (JSON)"
+                        ),
+                    },
+                    key="pricing_norm_editor",
+                )
+                if st.button(
+                    "Lưu thay đổi thành phiên bản nháp",
+                    type="primary",
+                    disabled=not can_edit_pricing,
+                ):
+                    try:
+                        changes = save_pricing_norm_edits(
+                            edited_pricing_df.to_dict(orient="records"),
+                            current_user,
+                        )
+                    except (ValueError, PermissionError, psycopg.Error) as pricing_error:
+                        st.error(f"Không thể lưu định mức: {pricing_error}")
+                    else:
+                        st.success(
+                            f"Đã tạo {changes} phiên bản nháp."
+                            if changes
+                            else "Không có thay đổi cần lưu."
+                        )
+                        st.rerun()
+
+                draft_codes = [
+                    row["item_code"]
+                    for row in pricing_norms
+                    if not row["is_approved"]
+                ]
+                if draft_codes:
+                    approve_col, history_col = st.columns(2)
+                    with approve_col:
+                        st.markdown("#### Phê duyệt định mức")
+                        draft_code = st.selectbox(
+                            "Mã định mức chờ duyệt",
+                            options=draft_codes,
+                            format_func=lambda code: next(
+                                f"{code} · {row['item_name']} · v{row['version']}"
+                                for row in pricing_norms
+                                if row["item_code"] == code
+                            ),
+                            key="pricing_norm_to_approve",
+                            disabled=not current_user.has_permission("pricing:approve"),
+                        )
+                        if st.button(
+                            "Phê duyệt phiên bản hiện tại",
+                            disabled=not current_user.has_permission("pricing:approve"),
+                        ):
+                            try:
+                                approve_pricing_norm(draft_code, current_user)
+                            except (ValueError, PermissionError, psycopg.Error) as approval_error:
+                                st.error(f"Không thể phê duyệt định mức: {approval_error}")
+                            else:
+                                st.success(f"Đã phê duyệt {draft_code}.")
+                                st.rerun()
+
+                st.markdown("#### Lịch sử phiên bản")
+                history_code = st.selectbox(
+                    "Định mức cần xem lịch sử",
+                    options=[row["item_code"] for row in pricing_norms],
+                    format_func=lambda code: next(
+                        f"{code} · {row['item_name']}"
+                        for row in pricing_norms
+                        if row["item_code"] == code
+                    ),
+                    key="pricing_norm_history",
+                )
+                history_rows = list_pricing_norm_history(history_code)
+                st.dataframe(
+                    pd.DataFrame(
+                        [
+                            {
+                                "Phiên bản": row["version"],
+                                "Nhóm": row["category"],
+                                "Tên": row["item_name"],
+                                "Đơn vị": row["unit"],
+                                "Đơn giá (VNĐ)": row["unit_price"],
+                                "Trạng thái": row["status"],
+                                "Người sửa": row["changed_by"],
+                                "Ngày sửa": row["created_at"],
+                                "Người duyệt": row["approved_by"] or "",
+                                "Ngày duyệt": row["approved_at"],
+                                "Quy tắc sizing": json.dumps(
+                                    row["sizing_rule"],
+                                    ensure_ascii=False,
+                                    sort_keys=True,
+                                ),
+                            }
+                            for row in history_rows
+                        ]
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                if "admin" in current_user.roles:
+                    st.markdown("#### Nhật ký kiểm toán gần đây")
+                    audit_events = list_audit_events(limit=100)
+                    st.dataframe(
+                        pd.DataFrame(
+                            [
+                                {
+                                    "Thời gian": row[6],
+                                    "Người dùng": row[0],
+                                    "Vai trò": ", ".join(row[1] or []),
+                                    "Hành động": row[2],
+                                    "Loại tài nguyên": row[3],
+                                    "Mã tài nguyên": row[4],
+                                    "Chi tiết": json.dumps(
+                                        row[5] or {},
+                                        ensure_ascii=False,
+                                        default=str,
+                                    ),
+                                }
+                                for row in audit_events
+                            ]
+                        ),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+        except psycopg.Error as pricing_db_error:
+            st.error(f"Không thể truy cập định mức trong PostgreSQL: {pricing_db_error}")

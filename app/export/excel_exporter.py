@@ -368,10 +368,35 @@ def generate_presales_excel_report(
     ws_sum["A18"].font = font_section
 
     scale_rows = [
-        ("Tổng số người dùng (Total Users)", metrics.total_users, "Người dùng"),
-        ("Người dùng truy cập đồng thời (CCU)", metrics.ccu, "CCU"),
-        ("Dung lượng lưu trữ dữ liệu dự kiến", metrics.storage_tb, "TB"),
-        ("Bao gồm hạ tầng máy chủ / Cloud", "Có" if metrics.include_hardware else "Không (Chỉ phần mềm)", "Phạm vi"),
+        (
+            "Tổng số người dùng (Total Users)",
+            metrics.total_users if metrics.total_users is not None else "Chưa xác định",
+            "Người dùng",
+        ),
+        (
+            "Người dùng truy cập đồng thời (CCU)",
+            metrics.ccu if metrics.ccu is not None else "Chưa xác định",
+            "CCU",
+        ),
+        (
+            "Dung lượng lưu trữ dữ liệu dự kiến",
+            metrics.storage_tb if metrics.storage_tb is not None else "Chưa xác định",
+            "TB",
+        ),
+        (
+            "Bao gồm hạ tầng máy chủ / Cloud",
+            "Chưa xác định"
+            if metrics.include_hardware is None
+            else "Có"
+            if metrics.include_hardware
+            else "Không (Chỉ phần mềm)",
+            "Phạm vi",
+        ),
+        (
+            "Thông số sizing đã được người phụ trách xác nhận",
+            "Có" if metrics.sizing_confirmed else "Chưa xác nhận",
+            "Trạng thái",
+        ),
     ]
     for i, (k, v, unit) in enumerate(scale_rows, start=19):
         fill = fill_zebra if i % 2 == 0 else fill_white
@@ -616,7 +641,7 @@ def generate_presales_excel_report(
         status_cell = ws_price.cell(
             row=note_row,
             column=1,
-            value="DỰ TOÁN SƠ BỘ — cần phê duyệt định mức trước khi phát hành",
+            value="DỰ TOÁN SƠ BỘ — cần xác nhận quy mô và phê duyệt định mức trước khi phát hành",
         )
         status_cell.font = Font(name="Segoe UI", size=11, bold=True, color="C00000")
         note_row += 1

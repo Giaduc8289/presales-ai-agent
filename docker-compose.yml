@@ -1,34 +1,45 @@
 services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: presales_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d presales_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
   presales-app:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: presales_app
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     env_file:
       - .env
     environment:
-      - DATABASE_URL=${DATABASE_URL_HOST}
-      - DOCLING_API_URL=http://docling-service:5001
-      - LANGGRAPH_CHECKPOINT_DB=${LANGGRAPH_CHECKPOINT_DB_HOST}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD}@postgres:5432/presales_db
+      LANGGRAPH_CHECKPOINT_DB: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/presales_db
+      DOCLING_API_URL: http://docling-service:5001
     volumes:
       - ./storage:/app/storage
     depends_on:
-      docling-service:
-        condition: service_started
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
 
-  # 1. Dịch vụ bóc tách tài liệu HSMT (PDF/DOCX -> Markdown giữ nguyên bảng biểu)
   docling-service:
     image: quay.io/docling-project/docling-serve:latest
-    container_name: presales_docling
-    ports:
-      - "5001:5001"
+    expose:
+      - "5001"
     environment:
-      - DOCLING_SERVE_ENABLE_UI=true
+      DOCLING_SERVE_ENABLE_UI: "true"
     volumes:
       - ./storage/uploads:/data/uploads
     restart: unless-stopped
@@ -39,20 +50,23 @@ services:
       retries: 5
       start_period: 20s
 
-  # 2. Dịch vụ giám sát & Tracing AI Agent (Langfuse)
   langfuse-server:
     image: langfuse/langfuse:2
-    container_name: presales_langfuse
+    profiles: ["observability"]
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     env_file:
       - .env
     environment:
-      - DATABASE_URL=${LANGFUSE_DATABASE_URL}
-      - NEXTAUTH_SECRET=${LANGFUSE_NEXTAUTH_SECRET}
-      - SALT=${LANGFUSE_SALT}
-      - NEXTAUTH_URL=http://localhost:3000
-      - TELEMETRY_ENABLED=false
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/langfuse_db
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET}
+      SALT: ${LANGFUSE_SALT}
+      NEXTAUTH_URL: http://localhost:3000
+      TELEMETRY_ENABLED: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
+
+volumes:
+  postgres-data:

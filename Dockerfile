@@ -19,4 +19,4 @@ EXPOSE 8501
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=5 \
     CMD curl -fsS http://localhost:8501/_stcore/health || exit 1
 
-CMD ["streamlit", "run", "app/ui/streamlit_app.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
+CMD ["sh", "-c", "python app/core/database.py && python app/tools/seed_pricing_norms.py && exec streamlit run app/ui/streamlit_app.py --server.address=0.0.0.0 --server.port=8501 --server.headless=true"]
