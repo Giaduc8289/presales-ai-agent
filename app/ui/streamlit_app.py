@@ -1238,26 +1238,26 @@ with tab_kb:
     with kb_col1:
         module_choice = st.selectbox(
             "Phân hệ sản phẩm",
-            options=AVAILABLE_MODULES + ["+ Nhập tên phân hệ mới..."],
-            key="kb_module_select",
+            options=AVAILABLE_MODULES,
+            key="kb_module_select_freeform",
+            accept_new_options=True,
+            placeholder="Chọn hoặc nhập phân hệ mới",
+            help="Có thể chọn phân hệ hiện có hoặc nhập tên phân hệ mới.",
             disabled=is_ingesting,
         )
-        if module_choice == "+ Nhập tên phân hệ mới...":
-            kb_module = st.text_input(
-                "Tên phân hệ mới (VD: DMS_Kho)",
-                value="Custom_Module",
-                disabled=is_ingesting,
-            ).strip()
-        else:
-            kb_module = module_choice
+        kb_module = (module_choice or "").strip()
 
     with kb_col2:
-        kb_doc_type = st.selectbox(
+        kb_doc_type_choice = st.selectbox(
             "Loại tài liệu",
             options=["SRS", "URD", "PROPOSAL", "ARCHITECTURE", "USER_GUIDE"],
-            key="kb_doc_type_select",
+            key="kb_doc_type_select_freeform",
+            accept_new_options=True,
+            placeholder="Chọn hoặc nhập loại tài liệu mới",
+            help="Có thể chọn loại có sẵn hoặc nhập loại tài liệu mới.",
             disabled=is_ingesting,
         )
+        kb_doc_type = (kb_doc_type_choice or "").strip().upper()
 
     with kb_col3:
         kb_version = st.text_input(
@@ -1322,7 +1322,9 @@ with tab_kb:
         if not kb_files:
             st.warning(            "Vui lòng chọn ít nhất một tài liệu sản phẩm trước khi bấm nạp.")
         elif not kb_module:
-            st.warning("Vui lòng nhập tên phân hệ sản phẩm.")
+            st.warning("Vui lòng chọn hoặc nhập tên phân hệ sản phẩm.")
+        elif not kb_doc_type:
+            st.warning("Vui lòng chọn hoặc nhập loại tài liệu.")
         else:
             KB_DOCS_DIR.mkdir(parents=True, exist_ok=True)
             saved_items = []
