@@ -1236,28 +1236,22 @@ with tab_kb:
 
     kb_col1, kb_col2, kb_col3, kb_col4, kb_col5 = st.columns([1.2, 1, 1, 1, 0.7])
     with kb_col1:
-        module_choice = st.selectbox(
+        kb_module = st.text_input(
             "Phân hệ sản phẩm",
-            options=AVAILABLE_MODULES,
-            key="kb_module_select_freeform",
-            accept_new_options=True,
-            placeholder="Chọn hoặc nhập phân hệ mới",
-            help="Có thể chọn phân hệ hiện có hoặc nhập tên phân hệ mới.",
+            key="kb_module_input",
+            placeholder="Nhập tên phân hệ, ví dụ: DMS_Kho",
+            help="Nhập tên phân hệ hiện có hoặc tên phân hệ mới.",
             disabled=is_ingesting,
-        )
-        kb_module = (module_choice or "").strip()
+        ).strip()
 
     with kb_col2:
-        kb_doc_type_choice = st.selectbox(
+        kb_doc_type = st.text_input(
             "Loại tài liệu",
-            options=["SRS", "URD", "PROPOSAL", "ARCHITECTURE", "USER_GUIDE"],
-            key="kb_doc_type_select_freeform",
-            accept_new_options=True,
-            placeholder="Chọn hoặc nhập loại tài liệu mới",
-            help="Có thể chọn loại có sẵn hoặc nhập loại tài liệu mới.",
+            key="kb_doc_type_input",
+            placeholder="Nhập loại, ví dụ: SRS, API",
+            help="Nhập loại tài liệu hiện có hoặc loại tài liệu mới.",
             disabled=is_ingesting,
-        )
-        kb_doc_type = (kb_doc_type_choice or "").strip().upper()
+        ).strip().upper()
 
     with kb_col3:
         kb_version = st.text_input(

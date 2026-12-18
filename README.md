@@ -92,7 +92,7 @@ Tải model BGE CrossEncoder vào thư mục local nội bộ, sau đó cấu h�
 - Trong tab kho tri thức, có thể xem nội dung đã chia đoạn, tải dữ liệu tri thức dạng CSV và tải tệp nguồn nếu tệp còn trên máy chủ, khớp với bản đã nạp.
 - Khi nạp phiên bản mới, chunks mới được lưu ở trạng thái staging; phiên bản đang dùng chỉ được thay sau khi toàn bộ embedding hoàn tất. Có thể kích hoạt lại phiên bản trước từ lịch sử.
 - Tệp nguồn được lưu theo SHA-256 để việc tải lại tài liệu cùng tên không ghi đè bản cũ.
-- Khi nạp tài liệu, có thể chọn phân hệ/loại tài liệu đã có hoặc nhập tên mới trực tiếp trong ô chọn.
+- Khi nạp tài liệu, nhập trực tiếp tên phân hệ và loại tài liệu vào các ô văn bản; có thể nhập tên mới tùy ý.
 
 ### Mẫu báo cáo
 
