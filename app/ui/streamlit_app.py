@@ -35,7 +35,10 @@ from app.ui.job_runner import (
     get_ingest_job,
 )
 from app.ingestion.ingest_pipeline import (
+    DEFAULT_KB_MODULES,
+    add_knowledge_module,
     activate_kb_document_version,
+    list_knowledge_modules,
     list_kb_documents,
     get_kb_document_chunks,
     list_kb_document_versions,
@@ -72,6 +75,31 @@ from app.core.background_jobs import (
     get_background_job,
     list_recent_background_jobs,
 )
+
+
+def _create_kb_module_from_confirmation() -> None:
+    if not st.session_state.get("kb_confirm_new_module"):
+        return
+
+    module_name = st.session_state.get("kb_new_module_name", "").strip()
+    try:
+        saved_module, created = add_knowledge_module(module_name)
+    except (ValueError, psycopg.Error, RuntimeError) as module_error:
+        st.session_state["_kb_module_create_error"] = str(module_error)
+    else:
+        st.session_state["_kb_module_to_select"] = saved_module
+        st.session_state["_kb_module_created_notice"] = (
+            "success" if created else "info",
+            (
+                f"Đã thêm phân hệ “{saved_module}” vào danh mục."
+                if created
+                else f"Phân hệ “{saved_module}” đã có trong danh mục."
+            ),
+        )
+
+    st.session_state["kb_confirm_new_module"] = False
+    st.session_state["kb_new_module_name"] = ""
+
 
 load_dotenv()
 
@@ -265,17 +293,16 @@ is_job_running = bool(active_job and active_job.is_running)
 active_ingest = get_ingest_job(st.session_state.ingest_job_id) if st.session_state.ingest_job_id else None
 is_ingesting = bool(active_ingest and active_ingest.is_running)
 
-# Lấy danh sách phân hệ hiện có trong DB để gợi ý động trên UI
-DEFAULT_MODULES = ["Core_Product", "eOffice", "ERP_Core", "HRM", "CRM"]
+# Lấy danh mục phân hệ từ DB để dùng chung khi nạp tài liệu và phân tích.
 try:
     _existing_kb = list_kb_documents()
-    _db_modules = sorted({row["Phân hệ"] for row in _existing_kb if row.get("Phân hệ")})
-    AVAILABLE_MODULES = sorted(set(DEFAULT_MODULES + _db_modules))
+    AVAILABLE_MODULES = list_knowledge_modules()
     _knowledge_revision = fingerprint_knowledge_documents(_existing_kb)
-except Exception:
+except psycopg.Error as knowledge_error:
     _existing_kb = []
-    AVAILABLE_MODULES = DEFAULT_MODULES
+    AVAILABLE_MODULES = DEFAULT_KB_MODULES
     _knowledge_revision = None
+    st.error(f"Không thể đọc danh mục phân hệ từ cơ sở dữ liệu: {knowledge_error}")
 
 if current_user.has_permission("history:read"):
     try:
@@ -1234,24 +1261,70 @@ with tab_kb:
         "AI sẽ dùng kho tri thức này để đối chiếu mức độ đáp ứng (STANDARD / CUSTOMIZATION) và trích dẫn bằng chứng."
     )
 
+    can_ingest_knowledge = current_user.has_permission("knowledge:ingest")
+    can_delete_knowledge = current_user.has_permission("knowledge:delete")
+
     kb_col1, kb_col2, kb_col3, kb_col4, kb_col5 = st.columns([1.2, 1, 1, 1, 0.7])
     with kb_col1:
-        kb_module = st.text_input(
+        module_create_error = st.session_state.pop("_kb_module_create_error", None)
+        if module_create_error:
+            st.error(f"Không thể thêm phân hệ: {module_create_error}")
+
+        module_created_notice = st.session_state.pop("_kb_module_created_notice", None)
+        if module_created_notice:
+            if module_created_notice[0] == "success":
+                st.success(module_created_notice[1])
+            else:
+                st.info(module_created_notice[1])
+
+        module_to_select = st.session_state.pop("_kb_module_to_select", None)
+        if module_to_select:
+            st.session_state["kb_module_select"] = module_to_select
+
+        new_module_option = "+ Thêm phân hệ mới..."
+        module_choice = st.selectbox(
             "Phân hệ sản phẩm",
-            key="kb_module_input",
-            placeholder="Nhập tên phân hệ, ví dụ: DMS_Kho",
-            help="Nhập tên phân hệ hiện có hoặc tên phân hệ mới.",
+            options=AVAILABLE_MODULES + [new_module_option],
+            key="kb_module_select",
+            help="Chọn phân hệ có sẵn hoặc chọn mục cuối danh sách để tạo phân hệ mới.",
             disabled=is_ingesting,
-        ).strip()
+        )
+        if module_choice == new_module_option:
+            new_module_name = st.text_input(
+                "Tên phân hệ mới",
+                key="kb_new_module_name",
+                placeholder="Ví dụ: DMS_Kho",
+                max_chars=100,
+                disabled=is_ingesting or not can_ingest_knowledge,
+            ).strip()
+            confirm_module_creation = st.checkbox(
+                f"Xác nhận thêm phân hệ “{new_module_name}” vào danh mục",
+                key="kb_confirm_new_module",
+                disabled=is_ingesting or not can_ingest_knowledge or not new_module_name,
+            )
+            st.button(
+                "Thêm phân hệ vào danh mục",
+                key="kb_add_module_button",
+                disabled=(
+                    is_ingesting
+                    or not can_ingest_knowledge
+                    or not new_module_name
+                    or not confirm_module_creation
+                ),
+                on_click=_create_kb_module_from_confirmation,
+            )
+            kb_module = ""
+        else:
+            kb_module = (module_choice or "").strip()
 
     with kb_col2:
-        kb_doc_type = st.text_input(
+        kb_doc_type = st.selectbox(
             "Loại tài liệu",
-            key="kb_doc_type_input",
-            placeholder="Nhập loại, ví dụ: SRS, API",
-            help="Nhập loại tài liệu hiện có hoặc loại tài liệu mới.",
+            options=["SRS", "URD", "PROPOSAL", "ARCHITECTURE", "USER_GUIDE"],
+            key="kb_doc_type_select",
+            help="Chọn loại tài liệu trong danh mục.",
             disabled=is_ingesting,
-        ).strip().upper()
+        )
 
     with kb_col3:
         kb_version = st.text_input(
@@ -1287,8 +1360,6 @@ with tab_kb:
         disabled=is_ingesting,
     ).strip()
 
-    can_ingest_knowledge = current_user.has_permission("knowledge:ingest")
-    can_delete_knowledge = current_user.has_permission("knowledge:delete")
     if not can_ingest_knowledge:
         st.info("Tài khoản hiện tại chỉ có quyền xem kho tri thức.")
 
@@ -1316,9 +1387,9 @@ with tab_kb:
         if not kb_files:
             st.warning(            "Vui lòng chọn ít nhất một tài liệu sản phẩm trước khi bấm nạp.")
         elif not kb_module:
-            st.warning("Vui lòng chọn hoặc nhập tên phân hệ sản phẩm.")
+            st.warning("Vui lòng chọn phân hệ sản phẩm trong danh mục.")
         elif not kb_doc_type:
-            st.warning("Vui lòng chọn hoặc nhập loại tài liệu.")
+            st.warning("Vui lòng chọn loại tài liệu trong danh mục.")
         else:
             KB_DOCS_DIR.mkdir(parents=True, exist_ok=True)
             saved_items = []

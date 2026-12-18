@@ -25,6 +25,8 @@ CONN_STR = os.getenv("LANGGRAPH_CHECKPOINT_DB") or os.getenv("DATABASE_URL", "")
     "postgresql+psycopg://", "postgresql://"
 )
 
+DEFAULT_KB_MODULES = ["Core_Product", "eOffice", "ERP_Core", "HRM", "CRM"]
+
 # Hỗ trợ xoay vòng nhiều API Key nếu khai báo GOOGLE_API_KEYS=key1,key2,... trong .env
 _raw_keys = os.getenv("GOOGLE_API_KEYS") or os.getenv("GOOGLE_API_KEY", "")
 API_KEYS = [k.strip() for k in _raw_keys.split(",") if k.strip()]
@@ -103,6 +105,90 @@ def _ensure_knowledge_version_schema() -> None:
                 );
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS knowledge_modules (
+                    module_name VARCHAR(100) NOT NULL
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_modules_name_normalized
+                ON knowledge_modules (LOWER(BTRIM(module_name)));
+                """
+            )
+            cur.executemany(
+                """
+                INSERT INTO knowledge_modules (module_name)
+                VALUES (%s)
+                ON CONFLICT DO NOTHING;
+                """,
+                [(module_name,) for module_name in DEFAULT_KB_MODULES],
+            )
+            cur.execute(
+                """
+                INSERT INTO knowledge_modules (module_name)
+                SELECT DISTINCT ON (LOWER(BTRIM(module_name))) BTRIM(module_name)
+                FROM knowledge_chunks
+                WHERE NULLIF(BTRIM(module_name), '') IS NOT NULL
+                  AND COALESCE(metadata->>'knowledge_tier', 'PRODUCT') = 'PRODUCT'
+                ORDER BY LOWER(BTRIM(module_name)), BTRIM(module_name)
+                ON CONFLICT DO NOTHING;
+                """
+            )
+
+
+def list_knowledge_modules() -> List[str]:
+    _ensure_knowledge_version_schema()
+    with psycopg.connect(CONN_STR) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT module_name
+                FROM knowledge_modules
+                ORDER BY LOWER(module_name), module_name;
+                """
+            )
+            return [row[0] for row in cur.fetchall()]
+
+
+def add_knowledge_module(module_name: str) -> tuple[str, bool]:
+    normalized_name = module_name.strip()
+    if not normalized_name:
+        raise ValueError("Tên phân hệ không được để trống.")
+    if len(normalized_name) > 100:
+        raise ValueError("Tên phân hệ không được dài quá 100 ký tự.")
+
+    _ensure_knowledge_version_schema()
+    with psycopg.connect(CONN_STR) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO knowledge_modules (module_name)
+                VALUES (%s)
+                ON CONFLICT DO NOTHING
+                RETURNING module_name;
+                """,
+                (normalized_name,),
+            )
+            inserted = cur.fetchone()
+            if inserted:
+                return inserted[0], True
+
+            cur.execute(
+                """
+                SELECT module_name
+                FROM knowledge_modules
+                WHERE LOWER(BTRIM(module_name)) = LOWER(BTRIM(%s))
+                LIMIT 1;
+                """,
+                (normalized_name,),
+            )
+            existing = cur.fetchone()
+            if existing:
+                return existing[0], False
+            raise RuntimeError("Không thể thêm phân hệ vào danh mục.")
 
 
 def _get_next_api_key() -> str:
